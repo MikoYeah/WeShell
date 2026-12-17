@@ -4,6 +4,7 @@ mod backend;
 mod config;
 mod icons;
 mod ime;
+mod portal;
 mod terminal;
 mod terminal_view;
 mod theme;
@@ -26,13 +27,14 @@ use gpui::{
     div, point, prelude::*, px, rgba, size, svg, AnimationExt, App, Bounds, ClipboardItem, Context,
     DragMoveEvent, Entity, EntityInputHandler, ExternalPaths, FileDropEvent, FocusHandle,
     FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, Render, ScrollEvent, ScrollHandle,
+    MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, Point, Render, ScrollEvent, ScrollHandle,
     SharedString, SpringAnimation, SpringConfig, TitlebarOptions, TouchPhase, UTF16Selection,
     Window, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
 use icons::{file_icon_for, WeShellAssets};
 use ime::{utf16_len, utf16_replace, utf16_substring, ImeState};
+use portal::PortalVortexElement;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -1485,6 +1487,11 @@ pub(crate) struct WeShellApp {
     /// Standalone "检查更新" modal triggered by clicking the status-bar version.
     update_modal_open: bool,
     drop_hover: Option<DropTarget>,
+    /// Live local cursor position inside the hovered file-drop target (drives
+    /// the cursor-tracking spacetime portal vortex).
+    drop_cursor_pos: Option<Point<Pixels>>,
+    /// Brief (~420ms) post-drop implosion + shockwave burst at the drop point.
+    portal_burst: Option<(DropTarget, Option<Point<Pixels>>, Instant)>,
     /// (Pane id, drop zone) currently hovered by a pane drag (swap or re-split).
     pane_drop_target: Option<(String, DropZone)>,
     /// (Pane id, edge zone) currently hovered by a tab drag (split target).
@@ -1887,6 +1894,8 @@ impl WeShellApp {
             zoom_hud_at: None,
             update_modal_open: false,
             drop_hover: None,
+            drop_cursor_pos: None,
+            portal_burst: None,
             pane_drop_target: None,
             tab_drop_target: None,
             term_search_open: false,
@@ -2151,6 +2160,16 @@ impl WeShellApp {
                     }
                 }
 
+                // Expire the post-drop portal implosion shockwave after 420ms.
+                if app
+                    .portal_burst
+                    .as_ref()
+                    .is_some_and(|(_, _, at)| at.elapsed().as_millis() >= 420)
+                {
+                    app.portal_burst = None;
+                    any_changed = true;
+                }
+
                 // Advance the spinner / progress animation while anything is
                 // connecting, transferring, listing, or running a single-shot
                 // op, so the UI keeps repainting. Paused transfers are
@@ -2162,6 +2181,8 @@ impl WeShellApp {
                     })
                     || app.sftp.loading
                     || app.sftp.op_busy.is_some()
+                    || app.drop_hover.is_some()
+                    || app.portal_burst.is_some()
                     || matches!(
                         app.update_state,
                         UpdateUiState::Checking | UpdateUiState::Downloading { .. }
@@ -7522,93 +7543,89 @@ fn file_cells(
     }
     /// SFTP drawer docked on the right: header, file tabs (服务器 /
     /// 本地), transfer tabs, footer.
-    /// Spring-animated macOS drop-zone overlay shared by the SFTP
+    /// Cursor-tracking Spacetime Portal / Vortex overlay shared by the SFTP
     /// right drawer, SFTP bottom panel, and every terminal pane.
     fn render_drop_overlay(
         &self,
-        anim_id: &'static str,
+        _anim_id: &'static str,
         drop_dir: String,
+        cursor_local: Option<Point<Pixels>>,
+        burst_progress: Option<f32>,
         p: AppTheme,
     ) -> gpui::AnyElement {
-        let bob = ((self.spinner_frame as f32 / 14.0).sin() * 2.5).round();
-        let backdrop_bg = if p.is_light {
-            c(0x007aff12)
-        } else {
-            c(0x38bdf814)
+        let time_secs = self.blink_epoch.elapsed().as_secs_f32();
+        let portal = PortalVortexElement {
+            cursor_local,
+            time_secs,
+            burst_progress,
+            is_light: p.is_light,
         };
-        div()
-            .absolute()
-            .inset_0()
-            .p_3()
-            .bg(backdrop_bg)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .size_full()
-                    .rounded(px(12.0))
-                    .border_2()
-                    .border_dashed()
-                    .border_color(p.accent)
+
+        // Floating destination capsule tracks neatly right below the portal
+        // core while hovering (vanishes cleanly during the post-drop implosion).
+        let label_pill = if burst_progress.is_none() {
+            let pill = div()
+                .px_3()
+                .py_1()
+                .rounded_full()
+                .bg(c(0x0b1024e6))
+                .border_1()
+                .border_color(c(0x38bdf866))
+                .shadow_lg()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c(0xe0f2feff))
+                        .whitespace_nowrap()
+                        .child("释放以传送文件"),
+                )
+                .child(
+                    div()
+                        .px_1p5()
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(c(0x38bdf824))
+                        .font_family("Menlo")
+                        .text_size(px(10.5))
+                        .text_color(c(0x7dd3fcff))
+                        .whitespace_nowrap()
+                        .child(drop_dir),
+                );
+            Some(match cursor_local {
+                Some(pt) => {
+                    let y = f32::from(pt.y);
+                    let x = f32::from(pt.x);
+                    div()
+                        .absolute()
+                        .left(px((x - 96.0).max(12.0)))
+                        .top(px(y + 58.0))
+                        .child(pill)
+                        .into_any_element()
+                }
+                None => div()
+                    .absolute()
+                    .inset_0()
+                    .pt(px(124.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(
-                        div()
-                            .px_5()
-                            .py_4()
-                            .rounded(px(14.0))
-                            .bg(p.bg_surface)
-                            .border_1()
-                            .border_color(p.accent_border)
-                            .shadow_lg()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .size(px(42.0))
-                                    .rounded_full()
-                                    .bg(p.accent_soft)
-                                    .border_1()
-                                    .border_color(p.accent_border)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .pb(px(bob.max(0.0)))
-                                    .pt(px((-bob).max(0.0)))
-                                    .child(icon("icons/upload.svg", 18.0, p.accent)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child("释放以上传文件"),
-                            )
-                            .child(
-                                div()
-                                    .px_2p5()
-                                    .py_0p5()
-                                    .rounded(px(6.0))
-                                    .bg(p.bg_elevated)
-                                    .font_family("Menlo")
-                                    .text_size(px(11.0))
-                                    .text_color(p.text_secondary)
-                                    .child(drop_dir),
-                            ),
-                    ),
-            )
-            .with_spring(
-                anim_id,
-                SpringAnimation::new(SLIDE_SPRING).to(1.0).from(0.0),
-                |el, v: f32| {
-                    let t = v.clamp(0.0, 1.0);
-                    el.opacity(t).pt(px(12.0 + (1.0 - t) * 10.0))
-                },
-            )
+                    .child(pill)
+                    .into_any_element(),
+            })
+        } else {
+            None
+        };
+
+        div()
+            .absolute()
+            .inset_0()
+            .overflow_hidden()
+            .child(portal)
+            .when_some(label_pill, |el, pill| el.child(pill))
             .into_any_element()
     }
 
@@ -7618,6 +7635,11 @@ fn file_cells(
         // with a toast. Gate it on the active pane's session.
         let drop_active =
             self.active_ssh_profile().is_some() && self.drop_hover == Some(DropTarget::Sftp);
+        let sftp_burst = self
+            .portal_burst
+            .as_ref()
+            .filter(|(t, _, _)| *t == DropTarget::Sftp)
+            .map(|(_, pos, at)| (*pos, (at.elapsed().as_secs_f32() / 0.42).min(1.0)));
         let drop_dir = Self::display_remote_dir(&self.sftp.current_path);
         let inner = div()
             .id("sftp-drawer")
@@ -7627,36 +7649,51 @@ fn file_cells(
             .bg(p.bg_sidebar)
             .border_l_1()
             .border_color(p.border_subtle)
-            .when(drop_active, |el| el.bg(p.accent_soft))
             .flex()
             .flex_col()
             .on_drag_move(cx.listener(
-                |this, _event: &DragMoveEvent<ExternalPaths>, _, cx| {
-                    if this.drop_hover != Some(DropTarget::Sftp) {
-                        this.drop_hover = Some(DropTarget::Sftp);
-                        cx.notify();
+                |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    if !event.bounds.contains(&event.event.position) {
+                        return;
                     }
+                    let local = point(
+                        event.event.position.x - event.bounds.origin.x,
+                        event.event.position.y - event.bounds.origin.y,
+                    );
+                    this.drop_hover = Some(DropTarget::Sftp);
+                    this.drop_cursor_pos = Some(local);
+                    cx.notify();
                     cx.stop_propagation();
                 },
             ))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                let pos = this.drop_cursor_pos.take();
                 this.drop_hover = None;
+                this.portal_burst = Some((DropTarget::Sftp, pos, Instant::now()));
                 this.handle_dropped_paths(paths.paths().to_vec());
                 cx.notify();
             }))
             // Internal drag from the local file list onto the server
-            // area: same highlight + overlay as a Finder drop.
+            // area: same portal vortex as a Finder drop.
             .on_drag_move(cx.listener(
-                |this, _event: &DragMoveEvent<DragLocalFile>, _, cx| {
-                    if this.drop_hover != Some(DropTarget::Sftp) {
-                        this.drop_hover = Some(DropTarget::Sftp);
-                        cx.notify();
+                |this, event: &DragMoveEvent<DragLocalFile>, _, cx| {
+                    if !event.bounds.contains(&event.event.position) {
+                        return;
                     }
+                    let local = point(
+                        event.event.position.x - event.bounds.origin.x,
+                        event.event.position.y - event.bounds.origin.y,
+                    );
+                    this.drop_hover = Some(DropTarget::Sftp);
+                    this.drop_cursor_pos = Some(local);
+                    cx.notify();
                     cx.stop_propagation();
                 },
             ))
             .on_drop(cx.listener(|this, drag: &DragLocalFile, _, cx| {
+                let pos = this.drop_cursor_pos.take();
                 this.drop_hover = None;
+                this.portal_burst = Some((DropTarget::Sftp, pos, Instant::now()));
                 this.handle_dropped_paths(vec![drag.path.clone()]);
                 cx.notify();
             }))
@@ -7665,8 +7702,14 @@ fn file_cells(
             .child(self.render_transfer_tabs(p, cx, false))
             .child(self.render_drawer_footer(p))
             .child(self.render_drawer_menu(p, cx))
-            .when(drop_active, |el| {
-                el.child(self.render_drop_overlay("sftp-drop-anim", drop_dir, p))
+            .when(drop_active || sftp_burst.is_some(), |el| {
+                let (pos, burst) = if drop_active {
+                    (self.drop_cursor_pos, None)
+                } else {
+                    let (bp, prog) = sftp_burst.unwrap();
+                    (bp, Some(prog))
+                };
+                el.child(self.render_drop_overlay("sftp-drop-anim", drop_dir, pos, burst, p))
             });
         // Always mounted: the width spring animates 340 <-> 0 instead
         // of the drawer popping in/out of the layout.
@@ -7691,6 +7734,11 @@ fn file_cells(
         // with a toast. Gate it on the active pane's session.
         let drop_active =
             self.active_ssh_profile().is_some() && self.drop_hover == Some(DropTarget::Sftp);
+        let sftp_burst = self
+            .portal_burst
+            .as_ref()
+            .filter(|(t, _, _)| *t == DropTarget::Sftp)
+            .map(|(_, pos, at)| (*pos, (at.elapsed().as_secs_f32() / 0.42).min(1.0)));
         let drop_dir = Self::display_remote_dir(&self.sftp.current_path);
         let inner = div()
             .id("sftp-bottom-panel")
@@ -7700,36 +7748,51 @@ fn file_cells(
             .bg(p.bg_sidebar)
             .border_t_1()
             .border_color(p.border_subtle)
-            .when(drop_active, |el| el.bg(p.accent_soft))
             .flex()
             .flex_col()
             .on_drag_move(cx.listener(
-                |this, _event: &DragMoveEvent<ExternalPaths>, _, cx| {
-                    if this.drop_hover != Some(DropTarget::Sftp) {
-                        this.drop_hover = Some(DropTarget::Sftp);
-                        cx.notify();
+                |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    if !event.bounds.contains(&event.event.position) {
+                        return;
                     }
+                    let local = point(
+                        event.event.position.x - event.bounds.origin.x,
+                        event.event.position.y - event.bounds.origin.y,
+                    );
+                    this.drop_hover = Some(DropTarget::Sftp);
+                    this.drop_cursor_pos = Some(local);
+                    cx.notify();
                     cx.stop_propagation();
                 },
             ))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                let pos = this.drop_cursor_pos.take();
                 this.drop_hover = None;
+                this.portal_burst = Some((DropTarget::Sftp, pos, Instant::now()));
                 this.handle_dropped_paths(paths.paths().to_vec());
                 cx.notify();
             }))
             // Internal drag from the local file list onto the server
-            // area: same highlight + overlay as a Finder drop.
+            // area: same portal vortex as a Finder drop.
             .on_drag_move(cx.listener(
-                |this, _event: &DragMoveEvent<DragLocalFile>, _, cx| {
-                    if this.drop_hover != Some(DropTarget::Sftp) {
-                        this.drop_hover = Some(DropTarget::Sftp);
-                        cx.notify();
+                |this, event: &DragMoveEvent<DragLocalFile>, _, cx| {
+                    if !event.bounds.contains(&event.event.position) {
+                        return;
                     }
+                    let local = point(
+                        event.event.position.x - event.bounds.origin.x,
+                        event.event.position.y - event.bounds.origin.y,
+                    );
+                    this.drop_hover = Some(DropTarget::Sftp);
+                    this.drop_cursor_pos = Some(local);
+                    cx.notify();
                     cx.stop_propagation();
                 },
             ))
             .on_drop(cx.listener(|this, drag: &DragLocalFile, _, cx| {
+                let pos = this.drop_cursor_pos.take();
                 this.drop_hover = None;
+                this.portal_burst = Some((DropTarget::Sftp, pos, Instant::now()));
                 this.handle_dropped_paths(vec![drag.path.clone()]);
                 cx.notify();
             }))
@@ -7763,8 +7826,14 @@ fn file_cells(
                     ),
             )
             .child(self.render_drawer_menu(p, cx))
-            .when(drop_active, |el| {
-                el.child(self.render_drop_overlay("sftp-drop-anim", drop_dir, p))
+            .when(drop_active || sftp_burst.is_some(), |el| {
+                let (pos, burst) = if drop_active {
+                    (self.drop_cursor_pos, None)
+                } else {
+                    let (bp, prog) = sftp_burst.unwrap();
+                    (bp, Some(prog))
+                };
+                el.child(self.render_drop_overlay("sftp-drop-anim", drop_dir, pos, burst, p))
             });
         // Always mounted: the height spring animates 300 <-> 0 instead
         // of the panel popping in/out of the layout.
@@ -10630,6 +10699,13 @@ fn file_cells(
                 let pane_id_banner = pane_id.clone();
                 let drop_hover_here =
                     self.drop_hover == Some(DropTarget::Terminal(pane_id.clone()));
+                let portal_burst_here = self
+                    .portal_burst
+                    .as_ref()
+                    .filter(|(t, _, _)| *t == DropTarget::Terminal(pane_id.clone()))
+                    .map(|(_, pos, at)| (*pos, (at.elapsed().as_secs_f32() / 0.42).min(1.0)));
+                let pane_id_drop_ext = pane_id.clone();
+                let pane_id_drop_local = pane_id.clone();
                 let drop_dir = Self::display_remote_dir(&self.sftp.current_path);
                 // Pane title for the title bar (same rule as the tab
                 // strip: live terminal title, else the profile name).
@@ -10881,48 +10957,71 @@ fn file_cells(
                             }
                         }
                     }))
-                    .on_drag_move(cx.listener(move |this, _event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
                         if this.any_overlay_open() {
                             cx.stop_propagation();
                             return;
                         }
-                        let target = DropTarget::Terminal(pane_id_hover.clone());
-                        if this.drop_hover != Some(target.clone()) {
-                            this.drop_hover = Some(target);
-                            cx.notify();
+                        if !event.bounds.contains(&event.event.position) {
+                            return;
                         }
+                        let local = point(
+                            event.event.position.x - event.bounds.origin.x,
+                            event.event.position.y - event.bounds.origin.y,
+                        );
+                        this.drop_hover = Some(DropTarget::Terminal(pane_id_hover.clone()));
+                        this.drop_cursor_pos = Some(local);
+                        cx.notify();
                         cx.stop_propagation();
                     }))
-                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
                         if this.any_overlay_open() {
                             return;
                         }
+                        let pos = this.drop_cursor_pos.take();
                         this.drop_hover = None;
+                        this.portal_burst = Some((
+                            DropTarget::Terminal(pane_id_drop_ext.clone()),
+                            pos,
+                            Instant::now(),
+                        ));
                         this.handle_dropped_paths(paths.paths().to_vec());
                         cx.notify();
                     }))
                     // Internal drag from the local file list: same
-                    // highlight + overlay, uploads to the SFTP current
+                    // spacetime portal vortex, uploads to the SFTP current
                     // directory (or the remote home if never opened).
                     .on_drag_move(cx.listener(
-                        move |this, _event: &DragMoveEvent<DragLocalFile>, _, cx| {
+                        move |this, event: &DragMoveEvent<DragLocalFile>, _, cx| {
                             if this.any_overlay_open() {
                                 cx.stop_propagation();
                                 return;
                             }
-                            let target = DropTarget::Terminal(pane_id_hover_local.clone());
-                            if this.drop_hover != Some(target.clone()) {
-                                this.drop_hover = Some(target);
-                                cx.notify();
+                            if !event.bounds.contains(&event.event.position) {
+                                return;
                             }
+                            let local = point(
+                                event.event.position.x - event.bounds.origin.x,
+                                event.event.position.y - event.bounds.origin.y,
+                            );
+                            this.drop_hover =
+                                Some(DropTarget::Terminal(pane_id_hover_local.clone()));
+                            this.drop_cursor_pos = Some(local);
+                            cx.notify();
                             cx.stop_propagation();
                         },
                     ))
-                    .on_drop(cx.listener(|this, drag: &DragLocalFile, _, cx| {
+                    .on_drop(cx.listener(move |this, drag: &DragLocalFile, _, cx| {
                         if this.any_overlay_open() {
                             return;
                         }
+                        let pos = this.drop_cursor_pos.take();
                         this.drop_hover = None;
+                        this.portal_burst = Some((
+                            DropTarget::Terminal(pane_id_drop_local.clone()),
+                            pos,
+                            Instant::now(),
+                        ));
                         this.handle_dropped_paths(vec![drag.path.clone()]);
                         cx.notify();
                     }))
@@ -11473,8 +11572,20 @@ fn file_cells(
                             )
                         },
                     )
-                    .when(drop_hover_here, |el| {
-                        el.child(self.render_drop_overlay("term-pane-drop-anim", drop_dir, p))
+                    .when(drop_hover_here || portal_burst_here.is_some(), |el| {
+                        let (pos, burst) = if drop_hover_here {
+                            (self.drop_cursor_pos, None)
+                        } else {
+                            let (bp, prog) = portal_burst_here.unwrap();
+                            (bp, Some(prog))
+                        };
+                        el.child(self.render_drop_overlay(
+                            "term-pane-drop-anim",
+                            drop_dir,
+                            pos,
+                            burst,
+                            p,
+                        ))
                     })
                     // Pane-drag hover: Center swaps positions; 4 edges re-dock & change split direction.
                     .when(pane_drop_here.is_some(), |el| {
@@ -13405,8 +13516,9 @@ impl Render for WeShellApp {
             .flex_col()
             .bg(p.bg_base)
             .on_file_drop_exit(cx.listener(|this, _event: &FileDropEvent, _, cx| {
-                if this.drop_hover.is_some() {
+                if this.drop_hover.is_some() || this.drop_cursor_pos.is_some() {
                     this.drop_hover = None;
+                    this.drop_cursor_pos = None;
                     cx.notify();
                 }
             }))
