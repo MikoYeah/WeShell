@@ -284,6 +284,25 @@ impl PaneNode {
         }
     }
 
+    fn collect_ssh_panes(&self, out: &mut Vec<(String, SessionProfile)>) {
+        match self {
+            PaneNode::Leaf(t) => {
+                if t.profile.kind == SessionKind::Ssh && t.is_connected() {
+                    let mut prof = t.profile.clone();
+                    if let Some(pwd) = &t.learned_password {
+                        prof.password = Some(pwd.clone());
+                    }
+                    out.push((t.id.clone(), prof));
+                }
+            }
+            PaneNode::Split { first, second, .. } => {
+                first.collect_ssh_panes(out);
+                second.collect_ssh_panes(out);
+            }
+            PaneNode::Empty => {}
+        }
+    }
+
     fn find(&self, id: &str) -> Option<&TerminalTab> {
         match self {
             PaneNode::Leaf(t) => (t.id == id).then_some(t),
@@ -1416,11 +1435,38 @@ impl Default for SftpState {
     }
 }
 
+enum PendingOverwrite {
+    Upload {
+        profile: SessionProfile,
+        files: Vec<(PathBuf, String)>,
+        conflict_names: Vec<String>,
+    },
+    Download {
+        profile: SessionProfile,
+        remote_path: String,
+        local_path: PathBuf,
+        name: String,
+    },
+}
+
+fn append_unique_suffix(name: &str, n: usize) -> String {
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        if !stem.is_empty() {
+            return format!("{stem} ({n}).{ext}");
+        }
+    }
+    format!("{name} ({n})")
+}
+
 struct MonitorState {
     open: bool,
     stats: Option<ServerStats>,
     last_fetch: Option<Instant>,
     rx: Option<Receiver<anyhow::Result<ServerStats>>>,
+    /// Per-pane live stats when multiple SSH panes are split side-by-side.
+    pane_stats: BTreeMap<String, ServerStats>,
+    pane_rxs: BTreeMap<String, Receiver<anyhow::Result<ServerStats>>>,
+    pane_last_fetch: BTreeMap<String, Instant>,
 }
 
 impl Default for MonitorState {
@@ -1430,6 +1476,9 @@ impl Default for MonitorState {
             stats: None,
             last_fetch: None,
             rx: None,
+            pane_stats: BTreeMap::new(),
+            pane_rxs: BTreeMap::new(),
+            pane_last_fetch: BTreeMap::new(),
         }
     }
 }
@@ -1536,6 +1585,10 @@ pub(crate) struct WeShellApp {
     pane_drop_target: Option<(String, DropZone)>,
     /// (Pane id, edge zone) currently hovered by a tab drag (split target).
     tab_drop_target: Option<(String, DropZone)>,
+    /// Tab index currently hovered while reordering tabs in the top tab bar.
+    tab_bar_drop_idx: Option<usize>,
+    /// Overwrite confirmation modal for same-name file upload/download.
+    confirm_overwrite: Option<PendingOverwrite>,
     /// Editor-grade `⌘F` full-scrollback terminal log search state.
     term_search_open: bool,
     term_search_query: String,
@@ -1941,6 +1994,8 @@ impl WeShellApp {
             portal_burst: None,
             pane_drop_target: None,
             tab_drop_target: None,
+            tab_bar_drop_idx: None,
+            confirm_overwrite: None,
             term_search_open: false,
             term_search_query: String::new(),
             term_search_case: false,
@@ -2352,11 +2407,56 @@ impl WeShellApp {
                 // stick: clear stale drop targets once no drag is
                 // active any more.
                 if !cx.has_active_drag()
-                    && (app.pane_drop_target.is_some() || app.tab_drop_target.is_some())
+                    && (app.pane_drop_target.is_some()
+                        || app.tab_drop_target.is_some()
+                        || app.tab_bar_drop_idx.is_some())
                 {
                     app.pane_drop_target = None;
                     app.tab_drop_target = None;
+                    app.tab_bar_drop_idx = None;
                     any_changed = true;
+                }
+
+                // Drain per-pane Monitor stats + periodic poll every 4s for all SSH panes
+                let mut finished_pane_rxs = Vec::new();
+                for (pid, rx) in &app.monitor.pane_rxs {
+                    if let Ok(res) = rx.try_recv() {
+                        finished_pane_rxs.push((pid.clone(), res));
+                    }
+                }
+                for (pid, res) in finished_pane_rxs {
+                    app.monitor.pane_rxs.remove(&pid);
+                    if let Ok(stats) = res {
+                        app.monitor.pane_stats.insert(pid, stats);
+                        any_changed = true;
+                    }
+                }
+                if app.monitor.open {
+                    let mut ssh_panes = Vec::new();
+                    if let Some(g) = app.tabs.get(app.active_tab) {
+                        g.root.collect_ssh_panes(&mut ssh_panes);
+                    }
+                    let live_ids: BTreeSet<String> =
+                        ssh_panes.iter().map(|(id, _)| id.clone()).collect();
+                    app.monitor.pane_stats.retain(|id, _| live_ids.contains(id));
+                    app.monitor.pane_last_fetch.retain(|id, _| live_ids.contains(id));
+                    for (pid, prof) in ssh_panes {
+                        if app.monitor.pane_rxs.contains_key(&pid) {
+                            continue;
+                        }
+                        let due = app
+                            .monitor
+                            .pane_last_fetch
+                            .get(&pid)
+                            .map(|t| t.elapsed() >= Duration::from_secs(4))
+                            .unwrap_or(true);
+                        if due {
+                            let (tx, rx) = mpsc::channel();
+                            app.monitor.pane_rxs.insert(pid.clone(), rx);
+                            app.monitor.pane_last_fetch.insert(pid, Instant::now());
+                            spawn_fetch_stats(prof, tx);
+                        }
+                    }
                 }
 
                 // Drain Monitor stats + periodic poll every 4s
@@ -2929,11 +3029,35 @@ impl WeShellApp {
             return;
         }
         let n = files.len();
+        // Check if any top-level uploaded filename already exists in the current remote dir.
+        let same_dir =
+            self.sftp.listed_path == dest || (self.sftp.listed_path.is_empty() && dest == ".");
+        let existing_names: BTreeSet<&str> = if same_dir {
+            self.sftp.entries.iter().map(|e| e.name.as_str()).collect()
+        } else {
+            BTreeSet::new()
+        };
+        let mut conflicts = Vec::new();
+        for p in &paths {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if existing_names.contains(name) {
+                    conflicts.push(name.to_string());
+                }
+            }
+        }
+        if !conflicts.is_empty() {
+            self.confirm_overwrite = Some(PendingOverwrite::Upload {
+                profile,
+                files,
+                conflict_names: conflicts,
+            });
+            return;
+        }
         for (local, remote) in files {
             self.start_sftp_upload(profile.clone(), local, remote, false);
         }
         // Open the drawer so the transfer progress is visible.
-        if !self.sftp.open {
+        if !self.sftp.open && !self.finder_mode {
             self.sftp.open = true;
             self.refresh_sftp();
         }
@@ -2942,6 +3066,28 @@ impl WeShellApp {
             n,
             Self::display_remote_dir(&dest)
         ));
+    }
+
+    /// Start downloading a remote file into `local_path`, or prompt if a file
+    /// with the same name already exists locally.
+    fn queue_download_with_check(
+        &mut self,
+        profile: SessionProfile,
+        remote_path: String,
+        local_path: PathBuf,
+        name: String,
+    ) {
+        if local_path.exists() {
+            self.confirm_overwrite = Some(PendingOverwrite::Download {
+                profile,
+                remote_path,
+                local_path,
+                name,
+            });
+            return;
+        }
+        self.start_sftp_download(profile, remote_path, local_path);
+        self.show_toast(format!("开始下载 {name}"));
     }
 
     /// One-line summary of the first running transfer, for the status bar.
@@ -3681,6 +3827,7 @@ impl WeShellApp {
             || self.context_menu.is_some()
             || self.sftp.menu_open
             || self.sftp.confirm_delete.is_some()
+            || self.confirm_overwrite.is_some()
     }
 
     /// Whether the terminal may own the IME right now: no input box
@@ -5615,8 +5762,14 @@ impl WeShellApp {
             )
     }
 
-    fn render_monitor_bar(&self, p: AppTheme) -> impl IntoElement {
-        let stats_row = if let Some(s) = &self.monitor.stats {
+    fn render_monitor_strip(
+        &self,
+        stats: Option<&ServerStats>,
+        p: AppTheme,
+        compact: bool,
+    ) -> impl IntoElement {
+        let bar_w = if compact { 28.0 } else { 44.0 };
+        let stats_row = if let Some(s) = stats {
             let mem_pct = if s.mem_total_mb > 0 {
                 (s.mem_used_mb as f32 / s.mem_total_mb as f32 * 100.0).clamp(0.0, 100.0)
             } else {
@@ -5626,24 +5779,24 @@ impl WeShellApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap_1()
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(if compact { 10.0 } else { 11.0 }))
                             .text_color(p.text_muted)
                             .child(label),
                     )
                     .child(
                         div()
-                            .w(px(44.0))
-                            .h(px(5.0))
+                            .w(px(bar_w))
+                            .h(px(4.5))
                             .rounded_full()
                             .bg(p.bg_elevated)
                             .overflow_hidden()
                             .child(
                                 div()
                                     .h_full()
-                                    .w(px(44.0 * (pct / 100.0)))
+                                    .w(px(bar_w * (pct / 100.0)))
                                     .rounded_full()
                                     .bg(bar_col),
                             ),
@@ -5651,7 +5804,7 @@ impl WeShellApp {
                     .child(
                         div()
                             .font_family("Menlo")
-                            .text_size(px(11.0))
+                            .text_size(px(if compact { 10.0 } else { 11.0 }))
                             .text_color(p.text_secondary)
                             .child(value),
                     )
@@ -5660,7 +5813,8 @@ impl WeShellApp {
             div()
                 .flex()
                 .items_center()
-                .gap_4()
+                .flex_wrap()
+                .gap(px(if compact { 10.0 } else { 16.0 }))
                 .child(metric_pill(
                     "CPU",
                     format!("{:.1}%", s.cpu_pct),
@@ -5696,7 +5850,7 @@ impl WeShellApp {
                         .flex()
                         .items_center()
                         .gap_1()
-                        .text_size(px(11.0))
+                        .text_size(px(if compact { 10.0 } else { 11.0 }))
                         .child(div().text_color(p.text_muted).child("LOAD"))
                         .child(
                             div()
@@ -5710,9 +5864,9 @@ impl WeShellApp {
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_size(px(11.0))
+                .text_size(px(if compact { 10.0 } else { 11.0 }))
                 .text_color(p.text_muted)
-                .child(if self.active_ssh_profile().is_some() {
+                .child(if compact || self.active_ssh_profile().is_some() {
                     "正在采集服务器实时指标..."
                 } else {
                     "实时监控仅支持已连接的 SSH 主机"
@@ -5720,22 +5874,34 @@ impl WeShellApp {
         };
 
         div()
-            .h(px(30.0))
-            .px_3()
+            .min_h(px(if compact { 24.0 } else { 30.0 }))
+            .w_full()
+            .px(px(if compact { 10.0 } else { 12.0 }))
+            .py(px(if compact { 3.0 } else { 0.0 }))
+            .flex_shrink_0()
             .bg(p.bg_sidebar)
             .border_b_1()
             .border_color(p.border_subtle)
             .flex()
             .items_center()
             .justify_between()
+            .overflow_hidden()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(icon("icons/activity.svg", 13.0, p.accent))
+                    .child(icon(
+                        "icons/activity.svg",
+                        if compact { 11.5 } else { 13.0 },
+                        p.accent,
+                    ))
                     .child(stats_row),
             )
+    }
+
+    fn render_monitor_bar(&self, p: AppTheme) -> impl IntoElement {
+        self.render_monitor_strip(self.monitor.stats.as_ref(), p, false)
     }
 
     /// Drawer header: title + ⋮ menu + refresh + close. The ⋮ menu
@@ -8705,8 +8871,12 @@ fn file_cells(
                     this.show_toast("暂不支持整文件夹拖拽下载，请拖单个文件".to_string());
                 } else if let Some(profile) = this.active_ssh_profile() {
                     let local_target = this.sftp.local.current_path.join(&drag.name);
-                    this.start_sftp_download(profile, drag.remote_path.clone(), local_target);
-                    this.show_toast(format!("开始下载 {} 到当前本地目录", drag.name));
+                    this.queue_download_with_check(
+                        profile,
+                        drag.remote_path.clone(),
+                        local_target,
+                        drag.name.clone(),
+                    );
                 }
                 cx.notify();
             }))
@@ -8949,15 +9119,12 @@ fn file_cells(
                                             if let Some(profile) = this.active_ssh_profile() {
                                                 let local_target =
                                                     this.sftp.local.current_path.join(&dl_name);
-                                                this.start_sftp_download(
+                                                this.queue_download_with_check(
                                                     profile,
                                                     dl_remote.clone(),
                                                     local_target,
+                                                    dl_name.clone(),
                                                 );
-                                                this.show_toast(format!(
-                                                    "开始下载 {} 到左侧本地目录",
-                                                    dl_name
-                                                ));
                                                 cx.notify();
                                             }
                                         }))
@@ -9162,6 +9329,248 @@ fn file_cells(
                     .child(local_pane)
                     .child(remote_pane),
             )
+    }
+
+    /// Same-name file overwrite confirmation modal (Overwrite / Keep Both / Cancel).
+    fn render_overwrite_confirm(
+        &self,
+        p: AppTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(pending) = &self.confirm_overwrite else {
+            return div().into_any_element();
+        };
+        let (title, summary) = match pending {
+            PendingOverwrite::Upload { conflict_names, .. } => {
+                let list = if conflict_names.len() == 1 {
+                    format!("远端目录中已存在同名文件「{}」。", conflict_names[0])
+                } else {
+                    format!(
+                        "远端目录中已存在 {} 个同名文件（如「{}」等）。",
+                        conflict_names.len(),
+                        conflict_names[0]
+                    )
+                };
+                ("同名文件冲突（上传）", list)
+            }
+            PendingOverwrite::Download { name, .. } => (
+                "同名文件冲突（下载）",
+                format!("本地目录中已存在同名文件「{name}」。"),
+            ),
+        };
+
+        swallow_mouse_events(
+            div()
+                .id("overwrite-confirm-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(c(0x00000038))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.confirm_overwrite = None;
+                    cx.notify();
+                })),
+        )
+        .child(
+            swallow_mouse_events(
+                div()
+                    .id("overwrite-confirm-card")
+                    .w(px(380.0))
+                    .rounded(px(12.0))
+                    .bg(p.bg_surface)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow_lg()
+                    .p(px(18.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(p.text_secondary)
+                            .child(summary),
+                    )
+                    .child(
+                        div()
+                            .pt(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("ow-cancel")
+                                    .h(px(28.0))
+                                    .px(px(12.0))
+                                    .rounded(px(6.0))
+                                    .bg(p.bg_elevated)
+                                    .border_1()
+                                    .border_color(p.border_subtle)
+                                    .hover(|s| s.bg(p.bg_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.0))
+                                    .text_color(p.text_secondary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_overwrite = None;
+                                        cx.notify();
+                                    }))
+                                    .child("取消"),
+                            )
+                            .child(
+                                div()
+                                    .id("ow-keep-both")
+                                    .h(px(28.0))
+                                    .px(px(12.0))
+                                    .rounded(px(6.0))
+                                    .bg(p.bg_elevated)
+                                    .border_1()
+                                    .border_color(p.border_subtle)
+                                    .hover(|s| s.bg(p.bg_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let Some(pending) = this.confirm_overwrite.take() else {
+                                            return;
+                                        };
+                                        match pending {
+                                            PendingOverwrite::Upload {
+                                                profile, files, ..
+                                            } => {
+                                                let existing: BTreeSet<String> = this
+                                                    .sftp
+                                                    .entries
+                                                    .iter()
+                                                    .map(|e| e.name.clone())
+                                                    .collect();
+                                                let n = files.len();
+                                                for (local, remote) in files {
+                                                    let (dir, fname) = remote
+                                                        .rsplit_once('/')
+                                                        .unwrap_or((".", remote.as_str()));
+                                                    let mut candidate = fname.to_string();
+                                                    let mut idx = 1usize;
+                                                    while existing.contains(&candidate) {
+                                                        candidate = append_unique_suffix(fname, idx);
+                                                        idx += 1;
+                                                    }
+                                                    let final_remote =
+                                                        Self::remote_join(dir, &candidate);
+                                                    this.start_sftp_upload(
+                                                        profile.clone(),
+                                                        local,
+                                                        final_remote,
+                                                        false,
+                                                    );
+                                                }
+                                                this.show_toast(format!(
+                                                    "已保留原文件，开始上传 {n} 个文件"
+                                                ));
+                                            }
+                                            PendingOverwrite::Download {
+                                                profile,
+                                                remote_path,
+                                                local_path,
+                                                name,
+                                            } => {
+                                                let parent = local_path
+                                                    .parent()
+                                                    .map(|p| p.to_path_buf())
+                                                    .unwrap_or_else(|| PathBuf::from("."));
+                                                let mut idx = 1usize;
+                                                let mut final_path = local_path.clone();
+                                                while final_path.exists() {
+                                                    let cand = append_unique_suffix(&name, idx);
+                                                    final_path = parent.join(cand);
+                                                    idx += 1;
+                                                }
+                                                this.start_sftp_download(
+                                                    profile,
+                                                    remote_path,
+                                                    final_path,
+                                                );
+                                                this.show_toast(format!(
+                                                    "已自动重命名并开始下载 {name}"
+                                                ));
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("保留两者"),
+                            )
+                            .child(
+                                div()
+                                    .id("ow-overwrite")
+                                    .h(px(28.0))
+                                    .px(px(14.0))
+                                    .rounded(px(6.0))
+                                    .bg(p.accent)
+                                    .hover(|s| s.opacity(0.88))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.on_accent)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let Some(pending) = this.confirm_overwrite.take() else {
+                                            return;
+                                        };
+                                        match pending {
+                                            PendingOverwrite::Upload {
+                                                profile, files, ..
+                                            } => {
+                                                let n = files.len();
+                                                for (local, remote) in files {
+                                                    this.start_sftp_upload(
+                                                        profile.clone(),
+                                                        local,
+                                                        remote,
+                                                        false,
+                                                    );
+                                                }
+                                                this.show_toast(format!("开始覆盖上传 {n} 个文件"));
+                                            }
+                                            PendingOverwrite::Download {
+                                                profile,
+                                                remote_path,
+                                                local_path,
+                                                name,
+                                            } => {
+                                                this.start_sftp_download(
+                                                    profile,
+                                                    remote_path,
+                                                    local_path,
+                                                );
+                                                this.show_toast(format!("开始覆盖下载 {name}"));
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("覆盖"),
+                            ),
+                    ),
+            ),
+        )
+        .into_any_element()
     }
 
     /// Standalone update & changelog dialog opened from the bottom-right version text.
@@ -12193,18 +12602,23 @@ fn file_cells(
                             }
                             let w = f32::from(b.size.width).max(1.0);
                             let h = f32::from(b.size.height).max(1.0);
-                            let fx = (f32::from(pos.x) - f32::from(b.origin.x)) / w;
-                            let fy = (f32::from(pos.y) - f32::from(b.origin.y)) / h;
-                            let zone = if fx < 0.25 {
-                                DropZone::Left
-                            } else if fx > 0.75 {
-                                DropZone::Right
-                            } else if fy < 0.25 {
-                                DropZone::Top
-                            } else if fy > 0.75 {
-                                DropZone::Bottom
-                            } else {
+                            let fx = ((f32::from(pos.x) - f32::from(b.origin.x)) / w).clamp(0.0, 1.0);
+                            let fy = ((f32::from(pos.y) - f32::from(b.origin.y)) / h).clamp(0.0, 1.0);
+                            let dl = fx;
+                            let dr = 1.0 - fx;
+                            let dt = fy;
+                            let db = 1.0 - fy;
+                            let min_d = dl.min(dr).min(dt).min(db);
+                            let zone = if min_d > 0.34 {
                                 DropZone::Center
+                            } else if (min_d - dl).abs() < 1e-4 {
+                                DropZone::Left
+                            } else if (min_d - dr).abs() < 1e-4 {
+                                DropZone::Right
+                            } else if (min_d - dt).abs() < 1e-4 {
+                                DropZone::Top
+                            } else {
+                                DropZone::Bottom
                             };
                             let next = Some((pane_id_tab_move.clone(), zone));
                             if this.tab_drop_target != next {
@@ -12321,6 +12735,13 @@ fn file_cells(
                                         .child(icon("icons/x.svg", 10.5, p.text_muted)),
                                 ),
                         )
+                    })
+                    .when(multi_pane && self.monitor.open && pane.profile.kind == SessionKind::Ssh, |el| {
+                        el.child(self.render_monitor_strip(
+                            self.monitor.pane_stats.get(&pane.id),
+                            p,
+                            true,
+                        ))
                     })
                     .child(
                         div()
@@ -12708,78 +13129,87 @@ fn file_cells(
                             );
                         el.child(overlay)
                     })
-                    // Tab-drag hover: tint the pane and mark the edge
-                    // the tab would split onto (or say the center does
-                    // nothing). The edge bar is what the drop will use.
+                    // Tab-drag hover: VS Code style half-pane preview for 4 edges.
                     .when(tab_drop_here.is_some(), |el| {
                         let zone = tab_drop_here.unwrap().1;
-                        let (label, edge) = match zone {
-                            DropZone::Left => ("分屏到左侧", 0),
-                            DropZone::Right => ("分屏到右侧", 1),
-                            DropZone::Top => ("分屏到上方", 2),
-                            DropZone::Bottom => ("分屏到下方", 3),
-                            DropZone::Center => ("中央：不分屏", 4),
+                        let (label, preview_region) = match zone {
+                            DropZone::Left => (
+                                "松手分屏到左侧",
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(gpui::relative(0.5))
+                                    .bg(p.accent_soft)
+                                    .border_r_2()
+                                    .border_color(p.accent),
+                            ),
+                            DropZone::Right => (
+                                "松手分屏到右侧",
+                                div()
+                                    .absolute()
+                                    .right_0()
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(gpui::relative(0.5))
+                                    .bg(p.accent_soft)
+                                    .border_l_2()
+                                    .border_color(p.accent),
+                            ),
+                            DropZone::Top => (
+                                "松手分屏到上方",
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(gpui::relative(0.5))
+                                    .bg(p.accent_soft)
+                                    .border_b_2()
+                                    .border_color(p.accent),
+                            ),
+                            DropZone::Bottom => (
+                                "松手分屏到下方",
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(gpui::relative(0.5))
+                                    .bg(p.accent_soft)
+                                    .border_t_2()
+                                    .border_color(p.accent),
+                            ),
+                            DropZone::Center => (
+                                "移至边缘以分屏",
+                                div().absolute().inset_0().bg(p.accent_soft),
+                            ),
                         };
-                        let overlay = div()
-                            .absolute()
-                            .size_full()
-                            .bg(p.accent_soft)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded(px(8.0))
-                                    .bg(p.bg_surface)
-                                    .border_1()
-                                    .border_color(p.accent_border)
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_primary)
-                                    .child(label),
-                            );
-                        let overlay = match edge {
-                            0 => overlay.child(
-                                div()
-                                    .absolute()
-                                    .left(px(0.0))
-                                    .top(px(0.0))
-                                    .bottom(px(0.0))
-                                    .w(px(6.0))
-                                    .bg(p.accent),
-                            ),
-                            1 => overlay.child(
-                                div()
-                                    .absolute()
-                                    .right(px(0.0))
-                                    .top(px(0.0))
-                                    .bottom(px(0.0))
-                                    .w(px(6.0))
-                                    .bg(p.accent),
-                            ),
-                            2 => overlay.child(
-                                div()
-                                    .absolute()
-                                    .top(px(0.0))
-                                    .left(px(0.0))
-                                    .right(px(0.0))
-                                    .h(px(6.0))
-                                    .bg(p.accent),
-                            ),
-                            3 => overlay.child(
-                                div()
-                                    .absolute()
-                                    .bottom(px(0.0))
-                                    .left(px(0.0))
-                                    .right(px(0.0))
-                                    .h(px(6.0))
-                                    .bg(p.accent),
-                            ),
-                            _ => overlay,
-                        };
-                        el.child(overlay)
+                        el.child(
+                            div()
+                                .absolute()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(preview_region)
+                                .child(
+                                    div()
+                                        .relative()
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded(px(8.0))
+                                        .bg(p.bg_surface)
+                                        .border_1()
+                                        .border_color(p.accent_border)
+                                        .shadow_md()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child(label),
+                                ),
+                        )
                     })
                     .into_any_element()
             }
@@ -14037,7 +14467,9 @@ impl Render for WeShellApp {
                         p.bg_elevated.opacity(0.45)
                     })
                     .border_1()
-                    .border_color(if is_selected {
+                    .border_color(if self.tab_bar_drop_idx == Some(idx) {
+                        p.accent
+                    } else if is_selected {
                         p.border_strong
                     } else {
                         p.border_subtle
@@ -14055,6 +14487,42 @@ impl Render for WeShellApp {
                             |info, _, _, cx| cx.new(|_| info.clone()),
                         )
                     })
+                    .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<DragTab>, _, cx| {
+                        if !ev.bounds.contains(&ev.event.position) {
+                            if this.tab_bar_drop_idx == Some(idx) {
+                                this.tab_bar_drop_idx = None;
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        let drag = ev.drag(cx);
+                        if drag.group_idx != idx {
+                            if this.tab_bar_drop_idx != Some(idx) {
+                                this.tab_bar_drop_idx = Some(idx);
+                                cx.notify();
+                            }
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .on_drop(cx.listener(move |this, drag: &DragTab, _, cx| {
+                        this.tab_bar_drop_idx = None;
+                        let from = drag.group_idx;
+                        let to = idx;
+                        if from != to && from < this.tabs.len() && to < this.tabs.len() {
+                            let active_id = this
+                                .tabs
+                                .get(this.active_tab)
+                                .map(|g| g.id.clone());
+                            let item = this.tabs.remove(from);
+                            this.tabs.insert(to, item);
+                            if let Some(aid) = active_id {
+                                if let Some(new_idx) = this.tabs.iter().position(|g| g.id == aid) {
+                                    this.active_tab = new_idx;
+                                }
+                            }
+                        }
+                        cx.notify();
+                    }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -14316,7 +14784,7 @@ impl Render for WeShellApp {
                 .flex()
                 .flex_col()
                 .overflow_hidden();
-            if self.monitor.open && !show_finder {
+            if self.monitor.open && !show_finder && !multi_pane {
                 col = col.child(self.render_monitor_bar(p));
             }
             if show_finder {
@@ -15014,6 +15482,9 @@ impl Render for WeShellApp {
         }
         if let Some(pending) = &self.confirm_delete_host {
             root = root.child(self.render_host_delete_confirm(p, pending, cx));
+        }
+        if self.confirm_overwrite.is_some() {
+            root = root.child(self.render_overwrite_confirm(p, cx));
         }
         if self.context_menu.is_some() {
             root = root.child(self.render_context_menu(p, window, cx));
