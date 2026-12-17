@@ -478,7 +478,9 @@ impl Element for TerminalCanvasElement {
         let cw = prepaint.cell_width;
         let lh = prepaint.line_height;
 
-        // Paint selection highlight if active
+        // Paint selection highlight if active (skip completely empty rows and
+        // clamp to each row's last non-whitespace column so dragging across
+        // blank terminal space never highlights empty canvas).
         if let Some((a, b)) = self.selection {
             let ((r0, c0), (r1, c1)) = if a <= b { (a, b) } else { (b, a) };
             let sel_bg = if is_light {
@@ -488,12 +490,19 @@ impl Element for TerminalCanvasElement {
                 hsla(211.0 / 360.0, 0.85, 0.60, 0.28)
             };
             for row in r0..=r1.min(prepaint.snapshot.rows.saturating_sub(1)) {
+                let Some(line) = prepaint.snapshot.lines.get(row) else {
+                    continue;
+                };
+                let Some(max_col) = row_content_end_col(&line.runs) else {
+                    continue;
+                };
                 let cs = if row == r0 { c0 } else { 0 };
-                let ce = if row == r1 {
+                let raw_ce = if row == r1 {
                     c1
                 } else {
                     prepaint.snapshot.cols.saturating_sub(1)
                 };
+                let ce = raw_ce.min(max_col);
                 if ce >= cs {
                     let x = origin_x + cw * cs as f32;
                     let y = origin_y + lh * row as f32;
@@ -1198,6 +1207,25 @@ pub fn handle_scroll_wheel(tab: &mut TerminalTab, event: &ScrollEvent) {
     }
 }
 
+/// Return the 0-based inclusive end column of the rightmost non-whitespace
+/// character on a terminal row, or `None` if the row is completely blank.
+fn row_content_end_col(runs: &[crate::terminal::RenderRun]) -> Option<usize> {
+    let mut last_end: Option<usize> = None;
+    for run in runs {
+        let single_wide = run.cell_count == 2 && run.text.chars().count() == 1;
+        let mut col = run.start_col;
+        for ch in run.text.chars() {
+            let w: usize = if single_wide { 2 } else { 1 };
+            if !ch.is_whitespace() && ch != '\0' {
+                let end = col + w.saturating_sub(1);
+                last_end = Some(last_end.map_or(end, |prev| prev.max(end)));
+            }
+            col += w;
+        }
+    }
+    last_end
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1244,5 +1272,25 @@ mod tests {
         assert_eq!(apply_caps_lock("1", true, false), "1");
         assert_eq!(apply_caps_lock(";", true, true), ";");
         assert_eq!(apply_caps_lock("ab", true, false), "ab");
+    }
+
+    #[test]
+    fn selection_bounds_skip_empty_rows_and_trailing_space() {
+        use crate::terminal::{RenderRun, RgbaColor};
+        let black = RgbaColor { r: 0, g: 0, b: 0, a: 255 };
+        let mk = |start_col: usize, text: &str, cell_count: usize| RenderRun {
+            start_col,
+            text: text.to_string(),
+            cell_count,
+            fg: black,
+            bg: black,
+            bold: false,
+            italic: false,
+            underline: false,
+        };
+        assert_eq!(row_content_end_col(&[]), None);
+        assert_eq!(row_content_end_col(&[mk(0, "     ", 5)]), None);
+        assert_eq!(row_content_end_col(&[mk(0, "ls -la   ", 9)]), Some(5));
+        assert_eq!(row_content_end_col(&[mk(0, "中", 2)]), Some(1));
     }
 }
