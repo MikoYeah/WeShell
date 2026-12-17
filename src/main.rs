@@ -1479,8 +1479,8 @@ pub(crate) struct WeShellApp {
     /// Standalone "检查更新" modal triggered by clicking the status-bar version.
     update_modal_open: bool,
     drop_hover: Option<DropTarget>,
-    /// Pane id currently hovered by a pane drag (swap target highlight).
-    pane_drop_target: Option<String>,
+    /// (Pane id, drop zone) currently hovered by a pane drag (swap or re-split).
+    pane_drop_target: Option<(String, DropZone)>,
     /// (Pane id, edge zone) currently hovered by a tab drag (split target).
     tab_drop_target: Option<(String, DropZone)>,
 }
@@ -2941,6 +2941,47 @@ impl WeShellApp {
         if let Some(group) = self.tabs.get_mut(tab_idx) {
             if group.root.swap_leaves(from_id, to_id) {
                 group.active_pane_id = from_id.to_string();
+            }
+        }
+        self.sync_drawer_session();
+    }
+
+    fn move_pane_to_edge(
+        &mut self,
+        tab_idx: usize,
+        from_id: &str,
+        to_id: &str,
+        dir: SplitDir,
+        new_first: bool,
+    ) {
+        if from_id == to_id {
+            return;
+        }
+        self.ime.clear_all();
+        if let Some(group) = self.tabs.get_mut(tab_idx) {
+            let old_root = std::mem::replace(&mut group.root, PaneNode::Empty);
+            let (remaining, removed) = old_root.remove_leaf(from_id);
+            match (remaining, removed) {
+                (Some(mut rest), Some(moved)) => {
+                    if let Some(orphan) = rest.split_leaf(to_id, dir, moved, new_first) {
+                        // Target vanished mid-drag: attach at root so session is never lost.
+                        group.root = PaneNode::Split {
+                            dir,
+                            first: Box::new(rest),
+                            second: Box::new(PaneNode::Leaf(orphan)),
+                        };
+                    } else {
+                        group.root = rest;
+                    }
+                    group.active_pane_id = from_id.to_string();
+                }
+                (Some(rest), None) => {
+                    group.root = rest;
+                }
+                (None, Some(moved)) => {
+                    group.root = PaneNode::Leaf(moved);
+                }
+                (None, None) => {}
             }
         }
         self.sync_drawer_session();
@@ -10120,8 +10161,10 @@ fn file_cells(
                     .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| pane.profile.name.clone());
                 // Drop highlights for the two internal drags.
-                let pane_drop_here =
-                    self.pane_drop_target.as_deref() == Some(pane.id.as_str());
+                let pane_drop_here = self
+                    .pane_drop_target
+                    .clone()
+                    .filter(|(id, _)| id == &pane.id);
                 let tab_drop_here = self
                     .tab_drop_target
                     .clone()
@@ -10182,7 +10225,7 @@ fn file_cells(
                     .flex()
                     .flex_col()
                     .when(multi_pane, |el| {
-                        el.border_1().border_color(if pane_drop_here {
+                        el.border_1().border_color(if pane_drop_here.is_some() {
                             p.accent
                         } else if is_active_pane {
                             p.accent_border
@@ -10368,21 +10411,54 @@ fn file_cells(
                         this.handle_dropped_paths(vec![drag.path.clone()]);
                         cx.notify();
                     }))
-                    // Drag a pane by its title bar onto another pane to
-                    // swap their positions (same tab only). The source
-                    // pane itself is never a target.
+                    // Drag a pane by its title bar onto another pane:
+                    // - Center: swap their positions
+                    // - Top / Bottom / Left / Right edge: re-dock & change split direction
                     .on_drag_move(cx.listener(
                         move |this, ev: &DragMoveEvent<DragPane>, _, cx| {
                             if this.any_overlay_open() {
                                 cx.stop_propagation();
                                 return;
                             }
-                            let drag = ev.drag(cx);
-                            if drag.pane_id == pane_id_swap {
+                            let b = ev.bounds;
+                            let pos = ev.event.position;
+                            if !b.contains(&pos) {
+                                if this
+                                    .pane_drop_target
+                                    .as_ref()
+                                    .is_some_and(|(id, _)| id == &pane_id_swap)
+                                {
+                                    this.pane_drop_target = None;
+                                    cx.notify();
+                                }
                                 return;
                             }
-                            if this.pane_drop_target.as_deref() != Some(pane_id_swap.as_str()) {
-                                this.pane_drop_target = Some(pane_id_swap.clone());
+                            let drag = ev.drag(cx);
+                            if drag.pane_id == pane_id_swap {
+                                if this.pane_drop_target.is_some() {
+                                    this.pane_drop_target = None;
+                                    cx.notify();
+                                }
+                                return;
+                            }
+                            let w = f32::from(b.size.width).max(1.0);
+                            let h = f32::from(b.size.height).max(1.0);
+                            let fx = (f32::from(pos.x) - f32::from(b.origin.x)) / w;
+                            let fy = (f32::from(pos.y) - f32::from(b.origin.y)) / h;
+                            let zone = if fy < 0.28 {
+                                DropZone::Top
+                            } else if fy > 0.72 {
+                                DropZone::Bottom
+                            } else if fx < 0.28 {
+                                DropZone::Left
+                            } else if fx > 0.72 {
+                                DropZone::Right
+                            } else {
+                                DropZone::Center
+                            };
+                            let next = Some((pane_id_swap.clone(), zone));
+                            if this.pane_drop_target != next {
+                                this.pane_drop_target = next;
                                 cx.notify();
                             }
                             cx.stop_propagation();
@@ -10392,9 +10468,53 @@ fn file_cells(
                         if this.any_overlay_open() {
                             return;
                         }
-                        this.pane_drop_target = None;
+                        let target = this.pane_drop_target.take();
                         if drag.pane_id != pane_id_swap_drop {
-                            this.swap_panes(tab_idx, &drag.pane_id, &pane_id_swap_drop);
+                            let zone = target
+                                .filter(|(id, _)| id == &pane_id_swap_drop)
+                                .map(|(_, z)| z)
+                                .unwrap_or(DropZone::Center);
+                            match zone {
+                                DropZone::Center => {
+                                    this.swap_panes(tab_idx, &drag.pane_id, &pane_id_swap_drop);
+                                }
+                                DropZone::Left => {
+                                    this.move_pane_to_edge(
+                                        tab_idx,
+                                        &drag.pane_id,
+                                        &pane_id_swap_drop,
+                                        SplitDir::Horizontal,
+                                        true,
+                                    );
+                                }
+                                DropZone::Right => {
+                                    this.move_pane_to_edge(
+                                        tab_idx,
+                                        &drag.pane_id,
+                                        &pane_id_swap_drop,
+                                        SplitDir::Horizontal,
+                                        false,
+                                    );
+                                }
+                                DropZone::Top => {
+                                    this.move_pane_to_edge(
+                                        tab_idx,
+                                        &drag.pane_id,
+                                        &pane_id_swap_drop,
+                                        SplitDir::Vertical,
+                                        true,
+                                    );
+                                }
+                                DropZone::Bottom => {
+                                    this.move_pane_to_edge(
+                                        tab_idx,
+                                        &drag.pane_id,
+                                        &pane_id_swap_drop,
+                                        SplitDir::Vertical,
+                                        false,
+                                    );
+                                }
+                            }
                         }
                         cx.notify();
                     }))
@@ -10410,12 +10530,23 @@ fn file_cells(
                                 cx.stop_propagation();
                                 return;
                             }
+                            let b = ev.bounds;
+                            let pos = ev.event.position;
+                            if !b.contains(&pos) {
+                                if this
+                                    .tab_drop_target
+                                    .as_ref()
+                                    .is_some_and(|(id, _)| id == &pane_id_tab_move)
+                                {
+                                    this.tab_drop_target = None;
+                                    cx.notify();
+                                }
+                                return;
+                            }
                             let drag = ev.drag(cx);
                             if drag.group_idx == tab_idx {
                                 return;
                             }
-                            let b = ev.bounds;
-                            let pos = ev.event.position;
                             let w = f32::from(b.size.width).max(1.0);
                             let h = f32::from(b.size.height).max(1.0);
                             let fx = (f32::from(pos.x) - f32::from(b.origin.x)) / w;
@@ -10827,33 +10958,51 @@ fn file_cells(
                     .when(drop_hover_here, |el| {
                         el.child(self.render_drop_overlay("term-pane-drop-anim", drop_dir, p))
                     })
-                    // Pane-drag hover: the target pane tints and says
-                    // what a drop will do (swap positions).
-                    .when(pane_drop_here, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .size_full()
-                                .bg(p.accent_soft)
-                                .border_1()
-                                .border_color(p.accent)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .px_3()
-                                        .py_2()
-                                        .rounded(px(8.0))
-                                        .bg(p.bg_surface)
-                                        .border_1()
-                                        .border_color(p.accent_border)
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text_primary)
-                                        .child("松手交换位置"),
-                                ),
-                        )
+                    // Pane-drag hover: Center swaps positions; 4 edges re-dock & change split direction.
+                    .when(pane_drop_here.is_some(), |el| {
+                        let zone = pane_drop_here.unwrap().1;
+                        let (label, edge) = match zone {
+                            DropZone::Left => ("松手移到左侧", 0),
+                            DropZone::Right => ("松手移到右侧", 1),
+                            DropZone::Top => ("松手移到上方", 2),
+                            DropZone::Bottom => ("松手移到下方", 3),
+                            DropZone::Center => ("松手交换位置", 4),
+                        };
+                        let overlay = div()
+                            .absolute()
+                            .size_full()
+                            .bg(p.accent_soft)
+                            .border_1()
+                            .border_color(p.accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(edge == 0, |d| {
+                                d.child(div().absolute().left_0().top_0().bottom_0().w(px(4.0)).bg(p.accent))
+                            })
+                            .when(edge == 1, |d| {
+                                d.child(div().absolute().right_0().top_0().bottom_0().w(px(4.0)).bg(p.accent))
+                            })
+                            .when(edge == 2, |d| {
+                                d.child(div().absolute().top_0().left_0().right_0().h(px(4.0)).bg(p.accent))
+                            })
+                            .when(edge == 3, |d| {
+                                d.child(div().absolute().bottom_0().left_0().right_0().h(px(4.0)).bg(p.accent))
+                            })
+                            .child(
+                                div()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(8.0))
+                                    .bg(p.bg_surface)
+                                    .border_1()
+                                    .border_color(p.accent_border)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
+                                    .child(label),
+                            );
+                        el.child(overlay)
                     })
                     // Tab-drag hover: tint the pane and mark the edge
                     // the tab would split onto (or say the center does
