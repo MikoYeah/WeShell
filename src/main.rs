@@ -7561,37 +7561,43 @@ fn file_cells(
             is_light: p.is_light,
         };
 
-        // Floating destination capsule tracks neatly right below the portal
-        // core while hovering (vanishes cleanly during the post-drop implosion).
+        // Minimalist native-matching destination pill positioned cleanly below
+        // the Finder filename badge so it never overlaps the dragged file icon.
         let label_pill = if burst_progress.is_none() {
             let pill = div()
                 .px_3()
                 .py_1()
                 .rounded_full()
-                .bg(c(0x0b1024e6))
+                .bg(p.bg_surface)
                 .border_1()
-                .border_color(c(0x38bdf866))
-                .shadow_lg()
+                .border_color(p.border_subtle)
+                .shadow_md()
                 .flex()
                 .items_center()
                 .gap_2()
                 .child(
                     div()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(p.accent),
+                )
+                .child(
+                    div()
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(c(0xe0f2feff))
+                        .text_color(p.text_primary)
                         .whitespace_nowrap()
-                        .child("释放以传送文件"),
+                        .child("释放上传至"),
                 )
                 .child(
                     div()
                         .px_1p5()
                         .py(px(1.0))
                         .rounded(px(4.0))
-                        .bg(c(0x38bdf824))
+                        .bg(p.bg_elevated)
                         .font_family("Menlo")
                         .text_size(px(10.5))
-                        .text_color(c(0x7dd3fcff))
+                        .text_color(p.text_secondary)
                         .whitespace_nowrap()
                         .child(drop_dir),
                 );
@@ -7601,15 +7607,15 @@ fn file_cells(
                     let x = f32::from(pt.x);
                     div()
                         .absolute()
-                        .left(px((x - 96.0).max(12.0)))
-                        .top(px(y + 58.0))
+                        .left(px((x - 78.0).max(12.0)))
+                        .top(px(y + 88.0))
                         .child(pill)
                         .into_any_element()
                 }
                 None => div()
                     .absolute()
                     .inset_0()
-                    .pt(px(124.0))
+                    .pt(px(156.0))
                     .flex()
                     .items_center()
                     .justify_center()
