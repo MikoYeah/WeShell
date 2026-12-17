@@ -512,6 +512,7 @@ pub fn import_ssh_config() -> Vec<SessionProfile> {
     out
 }
 
+#[cfg(target_os = "macos")]
 const KEYCHAIN_SERVICE: &str = "com.mikoyeah.weshell.ssh";
 
 /// Derive a machine-local keystream using SHA-256 so stored passwords are
