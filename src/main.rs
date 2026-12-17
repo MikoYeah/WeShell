@@ -197,7 +197,7 @@ fn render_input_value(
             .when_some(registrar, |el, r| el.child(r))
     } else {
         let shown = if masked {
-            "•".repeat(val.len())
+            "•".repeat(val.chars().count())
         } else {
             val.to_string()
         };
@@ -1634,10 +1634,12 @@ pub(crate) struct WeShellApp {
     input_selected_all: bool,
     /// Optional character-range selection `(start, end)` from mouse dragging inside an input box.
     input_sel_range: Option<(usize, usize)>,
-    /// Live mouse drag selection state inside the terminal `⌘F` search box.
-    term_search_selecting: bool,
-    term_search_drag_anchor: usize,
-    term_search_drag_start_x: f32,
+    /// Live mouse drag selection state for any text input box in the app.
+    input_drag_field: Option<ActiveField>,
+    input_drag_start_x: f32,
+    /// Password visibility toggles ("小眼睛") for SSH form & Quick Connect.
+    show_form_password: bool,
+    show_quick_password: bool,
     /// Live IME composition state (terminal pane / active input box).
     /// See `ime.rs`: the terminal side remembers its pane, so a
     /// switch drops a stale composition instead of committing it in
@@ -2072,9 +2074,10 @@ impl WeShellApp {
             active_input: None,
             input_selected_all: false,
             input_sel_range: None,
-            term_search_selecting: false,
-            term_search_drag_anchor: 0,
-            term_search_drag_start_x: 0.0,
+            input_drag_field: None,
+            input_drag_start_x: 0.0,
+            show_form_password: false,
+            show_quick_password: false,
             ime: ImeState::new(),
             focus_handle,
             ssh_form: NewSshForm::default(),
@@ -3163,7 +3166,6 @@ impl WeShellApp {
             return;
         };
         if pane.profile.kind != SessionKind::Ssh {
-            self.show_toast("本地终端无需上传文件，请拖到 SSH 窗格".to_string());
             return;
         }
         let mut profile = pane.profile.clone();
@@ -4102,6 +4104,39 @@ impl WeShellApp {
         self.active_input.is_none() && !self.any_overlay_open()
     }
 
+    /// Attach click-to-focus, double-click select-all, and horizontal mouse-drag
+    /// substring selection to any text input container in the app.
+    fn bind_input_mouse(
+        &self,
+        el: gpui::Stateful<gpui::Div>,
+        field: ActiveField,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        el.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.active_input = Some(field);
+                let char_len = this
+                    .active_input_text()
+                    .map(|t| t.chars().count())
+                    .unwrap_or(0);
+                if ev.click_count >= 2 && char_len > 0 {
+                    this.input_selected_all = true;
+                    this.input_sel_range = Some((0, char_len));
+                    this.input_drag_field = None;
+                } else {
+                    this.input_selected_all = false;
+                    this.input_sel_range = None;
+                    this.input_drag_field = Some(field);
+                    this.input_drag_start_x = f32::from(ev.position.x);
+                }
+                this.focus_handle.focus(window, cx);
+                cx.notify();
+            }),
+        )
+    }
+
     /// IME registration + marked text for one custom input box.
     /// `Some` only when `field` is the active input, so at most one
     /// registrar is mounted per frame.
@@ -4816,45 +4851,57 @@ impl WeShellApp {
                 if self.new_snippet_open {
                     let title_active = self.active_input == Some(ActiveField::SnippetTitle);
                     let cmd_active = self.active_input == Some(ActiveField::SnippetCommand);
-                    let title_field = div()
-                        .h(px(26.0))
-                        .px_2()
-                        .rounded(px(5.0))
-                        .bg(p.bg_base)
-                        .border_1()
-                        .border_color(if title_active { p.accent } else { p.border_subtle })
-                        .flex()
-                        .items_center()
-                        .text_size(px(11.5))
-                        .child(render_input_value(
-                            &self.new_snippet_title,
-                            "名称（如 查看端口）",
-                            title_active,
-                            false,
-                            self.cursor_blink_on,
-                            p,
-                            self.input_ime(ActiveField::SnippetTitle, cx),
-                        ));
-                    let cmd_field = div()
-                        .h(px(26.0))
-                        .px_2()
-                        .rounded(px(5.0))
-                        .bg(p.bg_base)
-                        .border_1()
-                        .border_color(if cmd_active { p.accent } else { p.border_subtle })
-                        .flex()
-                        .items_center()
-                        .font_family("Menlo")
-                        .text_size(px(11.0))
-                        .child(render_input_value(
-                            &self.new_snippet_cmd,
-                            "命令（回车保存）",
-                            cmd_active,
-                            false,
-                            self.cursor_blink_on,
-                            p,
-                            self.input_ime(ActiveField::SnippetCommand, cx),
-                        ));
+                    let title_field = self.bind_input_mouse(
+                        div()
+                            .id("new-snippet-title-input")
+                            .h(px(26.0))
+                            .px_2()
+                            .rounded(px(5.0))
+                            .bg(p.bg_base)
+                            .border_1()
+                            .border_color(if title_active { p.accent } else { p.border_subtle })
+                            .flex()
+                            .items_center()
+                            .cursor_text()
+                            .text_size(px(11.5))
+                            .child(render_input_value(
+                                &self.new_snippet_title,
+                                "名称（如 查看端口）",
+                                title_active,
+                                false,
+                                self.cursor_blink_on,
+                                p,
+                                self.input_ime(ActiveField::SnippetTitle, cx),
+                            )),
+                        ActiveField::SnippetTitle,
+                        cx,
+                    );
+                    let cmd_field = self.bind_input_mouse(
+                        div()
+                            .id("new-snippet-cmd-input")
+                            .h(px(26.0))
+                            .px_2()
+                            .rounded(px(5.0))
+                            .bg(p.bg_base)
+                            .border_1()
+                            .border_color(if cmd_active { p.accent } else { p.border_subtle })
+                            .flex()
+                            .items_center()
+                            .cursor_text()
+                            .font_family("Menlo")
+                            .text_size(px(11.0))
+                            .child(render_input_value(
+                                &self.new_snippet_cmd,
+                                "命令（回车保存）",
+                                cmd_active,
+                                false,
+                                self.cursor_blink_on,
+                                p,
+                                self.input_ime(ActiveField::SnippetCommand, cx),
+                            )),
+                        ActiveField::SnippetCommand,
+                        cx,
+                    );
                     snip_list = snip_list.child(
                         div()
                             .p_2()
@@ -5030,11 +5077,26 @@ impl WeShellApp {
                                 p.border_subtle
                             })
                             .cursor_text()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.active_input = Some(ActiveField::Search);
-                                this.focus_handle.focus(window, cx);
-                                cx.notify();
-                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.active_input = Some(ActiveField::Search);
+                                    let char_len = this.search_query.chars().count();
+                                    if ev.click_count >= 2 && char_len > 0 {
+                                        this.input_selected_all = true;
+                                        this.input_sel_range = Some((0, char_len));
+                                        this.input_drag_field = None;
+                                    } else {
+                                        this.input_selected_all = false;
+                                        this.input_sel_range = None;
+                                        this.input_drag_field = Some(ActiveField::Search);
+                                        this.input_drag_start_x = f32::from(ev.position.x);
+                                    }
+                                    this.focus_handle.focus(window, cx);
+                                    cx.notify();
+                                }),
+                            )
                             .child(icon("icons/search.svg", 12.0, p.text_muted))
                             .child(
                                 div()
@@ -5143,18 +5205,24 @@ impl WeShellApp {
                             .gap_2()
                             .child(icon("icons/folder-plus.svg", 13.0, p.accent))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(px(12.0))
-                                    .child(render_input_value(
-                                        &self.new_folder_name,
-                                        "输入文件夹名称后按 Enter...",
-                                        true,
-                                        false,
-                                        self.cursor_blink_on,
-                                        p,
-                                        self.input_ime(ActiveField::NewFolder, cx),
-                                    )),
+                                self.bind_input_mouse(
+                                    div()
+                                        .id("new-folder-input")
+                                        .flex_1()
+                                        .cursor_text()
+                                        .text_size(px(12.0))
+                                        .child(render_input_value(
+                                            &self.new_folder_name,
+                                            "输入文件夹名称后按 Enter...",
+                                            true,
+                                            false,
+                                            self.cursor_blink_on,
+                                            p,
+                                            self.input_ime(ActiveField::NewFolder, cx),
+                                        )),
+                                    ActiveField::NewFolder,
+                                    cx,
+                                ),
                             ),
                     );
                 }
@@ -5163,40 +5231,80 @@ impl WeShellApp {
                     let field_row = |label: &'static str,
                                      val: String,
                                      field: ActiveField,
-                                     masked: bool,
+                                     is_password: bool,
                                      cx: &mut Context<Self>| {
                         let is_active = self.active_input == Some(field);
-                        div()
-                            .id(SharedString::from(format!("field-{label}")))
-                            .h(px(28.0))
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .rounded(px(6.0))
-                            .bg(p.bg_base)
-                            .border_1()
-                            .border_color(if is_active {
-                                p.accent
-                            } else {
-                                p.border_subtle
-                            })
-                            .cursor_text()
-                            .overflow_hidden()
-                            .text_size(px(12.0))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.active_input = Some(field);
-                                this.focus_handle.focus(window, cx);
-                                cx.notify();
-                            }))
-                            .child(render_input_value(
-                                &val,
-                                label,
-                                is_active,
-                                masked,
-                                self.cursor_blink_on,
-                                p,
-                                self.input_ime(field, cx),
-                            ))
+                        let masked = is_password && !self.show_form_password;
+                        let show_pwd = self.show_form_password;
+                        self.bind_input_mouse(
+                            div()
+                                .id(SharedString::from(format!("field-{label}")))
+                                .h(px(28.0))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .rounded(px(6.0))
+                                .bg(p.bg_base)
+                                .border_1()
+                                .border_color(if is_active {
+                                    p.accent
+                                } else {
+                                    p.border_subtle
+                                })
+                                .cursor_text()
+                                .overflow_hidden()
+                                .text_size(px(12.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .child(render_input_value(
+                                            &val,
+                                            label,
+                                            is_active,
+                                            masked,
+                                            self.cursor_blink_on,
+                                            p,
+                                            self.input_ime(field, cx),
+                                        )),
+                                )
+                                .when(is_password, |el| {
+                                    el.child(
+                                        div()
+                                            .id("form-pwd-eye-toggle")
+                                            .size(px(20.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(p.bg_hover))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.show_form_password =
+                                                        !this.show_form_password;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(icon(
+                                                if show_pwd {
+                                                    "icons/eye.svg"
+                                                } else {
+                                                    "icons/eye-off.svg"
+                                                },
+                                                12.5,
+                                                p.text_muted,
+                                            )),
+                                    )
+                                }),
+                            field,
+                            cx,
+                        )
                     };
 
                     let f_name = field_row("名称 (可选)", self.ssh_form.name.clone(), ActiveField::FormName, false, cx);
@@ -5431,27 +5539,33 @@ impl WeShellApp {
                                     ))
                                     .child(icon("icons/folder.svg", 13.0, p.text_secondary))
                                     .child(if is_renaming {
-                                        div()
-                                            .flex_1()
-                                            .h(px(20.0))
-                                            .px_1p5()
-                                            .rounded(px(4.0))
-                                            .bg(p.bg_base)
-                                            .border_1()
-                                            .border_color(p.accent)
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(11.5))
-                                            .child(render_input_value(
-                                                &self.renaming_group_text,
-                                                "分组名...",
-                                                true,
-                                                false,
-                                                self.cursor_blink_on,
-                                                p,
-                                                self.input_ime(ActiveField::RenameGroup, cx),
-                                            ))
-                                            .into_any_element()
+                                        self.bind_input_mouse(
+                                            div()
+                                                .id("rename-group-input")
+                                                .flex_1()
+                                                .h(px(20.0))
+                                                .px_1p5()
+                                                .rounded(px(4.0))
+                                                .bg(p.bg_base)
+                                                .border_1()
+                                                .border_color(p.accent)
+                                                .flex()
+                                                .items_center()
+                                                .cursor_text()
+                                                .text_size(px(11.5))
+                                                .child(render_input_value(
+                                                    &self.renaming_group_text,
+                                                    "分组名...",
+                                                    true,
+                                                    false,
+                                                    self.cursor_blink_on,
+                                                    p,
+                                                    self.input_ime(ActiveField::RenameGroup, cx),
+                                                )),
+                                            ActiveField::RenameGroup,
+                                            cx,
+                                        )
+                                        .into_any_element()
                                     } else {
                                         div()
                                             .flex_1()
@@ -5579,27 +5693,36 @@ impl WeShellApp {
                                             .flex_col()
                                             .gap(px(1.5))
                                             .child(if is_renaming_host {
-                                                div()
-                                                    .w_full()
-                                                    .h(px(20.0))
-                                                    .px_1p5()
-                                                    .rounded(px(4.0))
-                                                    .bg(p.bg_base)
-                                                    .border_1()
-                                                    .border_color(p.accent)
-                                                    .flex()
-                                                    .items_center()
-                                                    .text_size(px(12.0))
-                                                    .child(render_input_value(
-                                                        &self.renaming_host_text,
-                                                        "主机名称...",
-                                                        true,
-                                                        false,
-                                                        self.cursor_blink_on,
-                                                        p,
-                                                        self.input_ime(ActiveField::RenameHost, cx),
-                                                    ))
-                                                    .into_any_element()
+                                                self.bind_input_mouse(
+                                                    div()
+                                                        .id("rename-host-input")
+                                                        .w_full()
+                                                        .h(px(20.0))
+                                                        .px_1p5()
+                                                        .rounded(px(4.0))
+                                                        .bg(p.bg_base)
+                                                        .border_1()
+                                                        .border_color(p.accent)
+                                                        .flex()
+                                                        .items_center()
+                                                        .cursor_text()
+                                                        .text_size(px(12.0))
+                                                        .child(render_input_value(
+                                                            &self.renaming_host_text,
+                                                            "主机名称...",
+                                                            true,
+                                                            false,
+                                                            self.cursor_blink_on,
+                                                            p,
+                                                            self.input_ime(
+                                                                ActiveField::RenameHost,
+                                                                cx,
+                                                            ),
+                                                        )),
+                                                    ActiveField::RenameHost,
+                                                    cx,
+                                                )
+                                                .into_any_element()
                                             } else {
                                                 div()
                                                     .w_full()
@@ -5806,72 +5929,108 @@ impl WeShellApp {
                     .items_center()
                     .gap_2()
                     .child(
-                        div()
-                            .id("quick-target")
-                            .flex_1()
-                            .h(px(34.0))
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .rounded(px(8.0))
-                            .bg(p.bg_base)
-                            .border_1()
-                            .border_color(if target_active {
-                                p.accent
-                            } else {
-                                p.border_subtle
-                            })
-                            .cursor_text()
-                            .overflow_hidden()
-                            .text_size(px(12.5))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.active_input = Some(ActiveField::QuickTarget);
-                                this.focus_handle.focus(window, cx);
-                                cx.notify();
-                            }))
-                            .child(render_input_value(
-                                &self.quick_target,
-                                "user@host:port",
-                                target_active,
-                                false,
-                                self.cursor_blink_on,
-                                p,
-                                self.input_ime(ActiveField::QuickTarget, cx),
-                            )),
+                        self.bind_input_mouse(
+                            div()
+                                .id("quick-target")
+                                .flex_1()
+                                .h(px(34.0))
+                                .px_3()
+                                .flex()
+                                .items_center()
+                                .rounded(px(8.0))
+                                .bg(p.bg_base)
+                                .border_1()
+                                .border_color(if target_active {
+                                    p.accent
+                                } else {
+                                    p.border_subtle
+                                })
+                                .cursor_text()
+                                .overflow_hidden()
+                                .text_size(px(12.5))
+                                .child(render_input_value(
+                                    &self.quick_target,
+                                    "user@host:port",
+                                    target_active,
+                                    false,
+                                    self.cursor_blink_on,
+                                    p,
+                                    self.input_ime(ActiveField::QuickTarget, cx),
+                                )),
+                            ActiveField::QuickTarget,
+                            cx,
+                        ),
                     )
                     .child(
-                        div()
-                            .id("quick-password")
-                            .w(px(120.0))
-                            .h(px(34.0))
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .rounded(px(8.0))
-                            .bg(p.bg_base)
-                            .border_1()
-                            .border_color(if pwd_active {
-                                p.accent
-                            } else {
-                                p.border_subtle
-                            })
-                            .cursor_text()
-                            .overflow_hidden()
-                            .text_size(px(12.5))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.active_input = Some(ActiveField::QuickPassword);
-                                this.focus_handle.focus(window, cx);
-                                cx.notify();
-                            }))
-                            .child(render_input_value(
-                                &self.quick_password,
-                                "密码 (可选)",
-                                pwd_active,
-                                true,
-                                self.cursor_blink_on,
-                                p,
-                                self.input_ime(ActiveField::QuickPassword, cx),
-                            )),
+                        self.bind_input_mouse(
+                            div()
+                                .id("quick-password")
+                                .w(px(148.0))
+                                .h(px(34.0))
+                                .pl_3()
+                                .pr_1p5()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .rounded(px(8.0))
+                                .bg(p.bg_base)
+                                .border_1()
+                                .border_color(if pwd_active {
+                                    p.accent
+                                } else {
+                                    p.border_subtle
+                                })
+                                .cursor_text()
+                                .overflow_hidden()
+                                .text_size(px(12.5))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .child(render_input_value(
+                                            &self.quick_password,
+                                            "密码 (可选)",
+                                            pwd_active,
+                                            !self.show_quick_password,
+                                            self.cursor_blink_on,
+                                            p,
+                                            self.input_ime(ActiveField::QuickPassword, cx),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id("quick-pwd-eye-toggle")
+                                        .size(px(22.0))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(p.bg_hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.show_quick_password =
+                                                    !this.show_quick_password;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(icon(
+                                            if self.show_quick_password {
+                                                "icons/eye.svg"
+                                            } else {
+                                                "icons/eye-off.svg"
+                                            },
+                                            13.0,
+                                            p.text_muted,
+                                        )),
+                                ),
+                            ActiveField::QuickPassword,
+                            cx,
+                        ),
                     )
                     .child(
                         div()
@@ -6697,11 +6856,26 @@ fn file_cells(
                             .whitespace_nowrap()
                             .font_family("Menlo")
                             .text_size(px(11.0))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.active_input = Some(ActiveField::SftpPath);
-                                this.focus_handle.focus(window, cx);
-                                cx.notify();
-                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.active_input = Some(ActiveField::SftpPath);
+                                    let char_len = this.sftp.current_path.chars().count();
+                                    if ev.click_count >= 2 && char_len > 0 {
+                                        this.input_selected_all = true;
+                                        this.input_sel_range = Some((0, char_len));
+                                        this.input_drag_field = None;
+                                    } else {
+                                        this.input_selected_all = false;
+                                        this.input_sel_range = None;
+                                        this.input_drag_field = Some(ActiveField::SftpPath);
+                                        this.input_drag_start_x = f32::from(ev.position.x);
+                                    }
+                                    this.focus_handle.focus(window, cx);
+                                    cx.notify();
+                                }),
+                            )
                             .child(render_input_value(
                                 &self.sftp.current_path,
                                 "/",
@@ -6803,55 +6977,65 @@ fn file_cells(
         if self.sftp.new_folder_open {
             let active = self.active_input == Some(ActiveField::SftpNewFolder);
             inputs = inputs.child(
-                div()
-                    .id("sftp-mkdir-input")
-                    .mx_2()
-                    .mt_1p5()
-                    .h(px(26.0))
-                    .px_2()
-                    .rounded(px(6.0))
-                    .bg(p.bg_base)
-                    .border_1()
-                    .border_color(p.accent)
-                    .flex()
-                    .items_center()
-                    .text_size(px(11.5))
-                    .child(render_input_value(
-                        &self.sftp.new_folder_name,
-                        "输入目录名后按 Enter...",
-                        active,
-                        false,
-                        self.cursor_blink_on,
-                        p,
-                        self.input_ime(ActiveField::SftpNewFolder, cx),
-                    )),
+                self.bind_input_mouse(
+                    div()
+                        .id("sftp-mkdir-input")
+                        .mx_2()
+                        .mt_1p5()
+                        .h(px(26.0))
+                        .px_2()
+                        .rounded(px(6.0))
+                        .bg(p.bg_base)
+                        .border_1()
+                        .border_color(p.accent)
+                        .flex()
+                        .items_center()
+                        .cursor_text()
+                        .text_size(px(11.5))
+                        .child(render_input_value(
+                            &self.sftp.new_folder_name,
+                            "输入目录名后按 Enter...",
+                            active,
+                            false,
+                            self.cursor_blink_on,
+                            p,
+                            self.input_ime(ActiveField::SftpNewFolder, cx),
+                        )),
+                    ActiveField::SftpNewFolder,
+                    cx,
+                ),
             );
         }
         if self.sftp.upload_open {
             let active = self.active_input == Some(ActiveField::SftpUploadLocal);
             inputs = inputs.child(
-                div()
-                    .id("sftp-upload-input")
-                    .mx_2()
-                    .mt_1p5()
-                    .h(px(26.0))
-                    .px_2()
-                    .rounded(px(6.0))
-                    .bg(p.bg_base)
-                    .border_1()
-                    .border_color(p.accent)
-                    .flex()
-                    .items_center()
-                    .text_size(px(11.5))
-                    .child(render_input_value(
-                        &self.sftp.upload_local_path,
-                        "本地路径 (如 ~/Downloads/a.txt) 按 Enter...",
-                        active,
-                        false,
-                        self.cursor_blink_on,
-                        p,
-                        self.input_ime(ActiveField::SftpUploadLocal, cx),
-                    )),
+                self.bind_input_mouse(
+                    div()
+                        .id("sftp-upload-input")
+                        .mx_2()
+                        .mt_1p5()
+                        .h(px(26.0))
+                        .px_2()
+                        .rounded(px(6.0))
+                        .bg(p.bg_base)
+                        .border_1()
+                        .border_color(p.accent)
+                        .flex()
+                        .items_center()
+                        .cursor_text()
+                        .text_size(px(11.5))
+                        .child(render_input_value(
+                            &self.sftp.upload_local_path,
+                            "本地路径 (如 ~/Downloads/a.txt) 按 Enter...",
+                            active,
+                            false,
+                            self.cursor_blink_on,
+                            p,
+                            self.input_ime(ActiveField::SftpUploadLocal, cx),
+                        )),
+                    ActiveField::SftpUploadLocal,
+                    cx,
+                ),
             );
         }
 
@@ -9808,17 +9992,25 @@ fn file_cells(
                         if !event.bounds.contains(&event.event.position) {
                             if this.drop_hover == Some(DropTarget::FinderLocal) {
                                 this.drop_hover = None;
+                                this.drop_cursor_pos = None;
                                 cx.notify();
                             }
                             return;
                         }
+                        let local = point(
+                            event.event.position.x - event.bounds.origin.x,
+                            event.event.position.y - event.bounds.origin.y,
+                        );
                         this.drop_hover = Some(DropTarget::FinderLocal);
+                        this.drop_cursor_pos = Some(local);
                         cx.notify();
                         cx.stop_propagation();
                     },
                 ))
                 .on_drop(cx.listener(move |this, drag: &DragRemoteFile, _, cx| {
+                    let pos = this.drop_cursor_pos.take();
                     this.drop_hover = None;
+                    this.portal_burst = Some((DropTarget::FinderLocal, pos, Instant::now()));
                     if drag.is_dir {
                         this.show_toast("暂不支持整文件夹拖拽下载，请拖单个文件".to_string());
                     } else if let Some(dest_dir) =
@@ -9850,47 +10042,29 @@ fn file_cells(
                     .overflow_y_scroll()
                     .child(items_container),
             )
-            .when(!is_local && (drop_active || burst_here.is_some()), |el| {
+            .when(drop_active || burst_here.is_some(), |el| {
                 let (pos, burst) = if drop_active {
                     (self.drop_cursor_pos, None)
                 } else {
                     let (bp, prog) = burst_here.unwrap();
                     (bp, Some(prog))
                 };
+                let label = if is_local {
+                    format!("下载至 {path_disp}")
+                } else {
+                    path_disp.clone()
+                };
                 el.child(self.render_drop_overlay(
-                    "pf-remote-drop",
-                    path_disp.clone(),
+                    if is_local {
+                        "pf-local-drop"
+                    } else {
+                        "pf-remote-drop"
+                    },
+                    label,
                     pos,
                     burst,
                     p,
                 ))
-            })
-            .when(is_local && drop_active, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .border_2()
-                        .border_color(p.accent)
-                        .bg(p.accent_soft)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .px_3()
-                                .py_1p5()
-                                .rounded_full()
-                                .bg(p.bg_surface)
-                                .border_1()
-                                .border_color(p.accent_border)
-                                .shadow_md()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_primary)
-                                .child(format!("释放下载至 {path_disp}")),
-                        ),
-                )
             })
             .into_any_element()
     }
@@ -11415,35 +11589,35 @@ fn file_cells(
                     .items_center()
                     .gap(px(10.0))
                     .child(
-                        div()
-                            .id("pref-download-dir-input")
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(28.0))
-                            .px(px(10.0))
-                            .flex()
-                            .items_center()
-                            .rounded(px(6.0))
-                            .bg(field_bg)
-                            .border_1()
-                            .border_color(if dl_active { p.accent } else { p.border_subtle })
-                            .cursor_text()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(12.5))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_input = Some(ActiveField::DownloadDir);
-                                cx.notify();
-                            }))
-                            .child(render_input_value(
-                                &self.download_dir_text,
-                                "~/Downloads（留空则每次下载时选择）",
-                                dl_active,
-                                false,
-                                self.cursor_blink_on,
-                                p,
-                                self.input_ime(ActiveField::DownloadDir, cx),
-                            )),
+                        self.bind_input_mouse(
+                            div()
+                                .id("pref-download-dir-input")
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .flex()
+                                .items_center()
+                                .rounded(px(6.0))
+                                .bg(field_bg)
+                                .border_1()
+                                .border_color(if dl_active { p.accent } else { p.border_subtle })
+                                .cursor_text()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(12.5))
+                                .child(render_input_value(
+                                    &self.download_dir_text,
+                                    "~/Downloads（留空则每次下载时选择）",
+                                    dl_active,
+                                    false,
+                                    self.cursor_blink_on,
+                                    p,
+                                    self.input_ime(ActiveField::DownloadDir, cx),
+                                )),
+                            ActiveField::DownloadDir,
+                            cx,
+                        ),
                     )
                     .child(
                         div()
@@ -12949,6 +13123,14 @@ fn file_cells(
                             cx.stop_propagation();
                             return;
                         }
+                        let is_ssh = this
+                            .tabs
+                            .get(tab_idx)
+                            .and_then(|g| g.root.find(&pane_id_hover))
+                            .is_some_and(|p| p.profile.kind == SessionKind::Ssh);
+                        if !is_ssh {
+                            return;
+                        }
                         let target = DropTarget::Terminal(pane_id_hover.clone());
                         if !event.bounds.contains(&event.event.position) {
                             if this.drop_hover == Some(target) {
@@ -12985,13 +13167,21 @@ fn file_cells(
                         );
                         cx.notify();
                     }))
-                    // Internal drag from the local file list: same
-                    // spacetime portal vortex, uploads to the SFTP current
-                    // directory (or the remote home if never opened).
+                    // Internal drag from a local file browser: only activate
+                    // the spacetime portal vortex on SSH panes (dropping back
+                    // onto a local pane silently cancels with zero toast).
                     .on_drag_move(cx.listener(
                         move |this, event: &DragMoveEvent<DragLocalFile>, _, cx| {
                             if this.any_overlay_open() {
                                 cx.stop_propagation();
+                                return;
+                            }
+                            let is_ssh = this
+                                .tabs
+                                .get(tab_idx)
+                                .and_then(|g| g.root.find(&pane_id_hover_local))
+                                .is_some_and(|p| p.profile.kind == SessionKind::Ssh);
+                            if !is_ssh {
                                 return;
                             }
                             let target = DropTarget::Terminal(pane_id_hover_local.clone());
@@ -13017,6 +13207,17 @@ fn file_cells(
                         if this.any_overlay_open() {
                             return;
                         }
+                        let is_ssh = this
+                            .tabs
+                            .get(tab_idx)
+                            .and_then(|g| g.root.find(&pane_id_drop_local))
+                            .is_some_and(|p| p.profile.kind == SessionKind::Ssh);
+                        if !is_ssh {
+                            this.drop_hover = None;
+                            this.drop_cursor_pos = None;
+                            cx.notify();
+                            return;
+                        }
                         let pos = this.drop_cursor_pos.take();
                         this.drop_hover = None;
                         this.portal_burst = Some((
@@ -13031,9 +13232,96 @@ fn file_cells(
                         );
                         cx.notify();
                     }))
-                    // Drag a pane by its title bar for LIVE real-time reflow:
-                    // immediately rearranges the layout as you cross edges or center,
-                    // and dragging back snaps it smoothly back into place!
+                    // Internal drag from a remote Finder pane onto a Local
+                    // Terminal pane: show the same spacetime portal vortex and
+                    // download straight into that local terminal's cwd!
+                    .on_drag_move(cx.listener({
+                        let pid = pane_id.clone();
+                        move |this, event: &DragMoveEvent<DragRemoteFile>, _, cx| {
+                            if this.any_overlay_open() {
+                                cx.stop_propagation();
+                                return;
+                            }
+                            let is_local_pane = this
+                                .tabs
+                                .get(tab_idx)
+                                .and_then(|g| g.root.find(&pid))
+                                .is_some_and(|p| p.profile.kind == SessionKind::LocalShell);
+                            if !is_local_pane {
+                                return;
+                            }
+                            let target = DropTarget::Terminal(pid.clone());
+                            if !event.bounds.contains(&event.event.position) {
+                                if this.drop_hover == Some(target) {
+                                    this.drop_hover = None;
+                                    this.drop_cursor_pos = None;
+                                    cx.notify();
+                                }
+                                return;
+                            }
+                            let local = point(
+                                event.event.position.x - event.bounds.origin.x,
+                                event.event.position.y - event.bounds.origin.y,
+                            );
+                            this.drop_hover = Some(target);
+                            this.drop_cursor_pos = Some(local);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .on_drop(cx.listener({
+                        let pid = pane_id.clone();
+                        move |this, drag: &DragRemoteFile, _, cx| {
+                            if this.any_overlay_open() {
+                                return;
+                            }
+                            let local_cwd = this
+                                .tabs
+                                .get(tab_idx)
+                                .and_then(|g| g.root.find(&pid))
+                                .filter(|p| p.profile.kind == SessionKind::LocalShell)
+                                .map(|p| {
+                                    p.prompt_cwd()
+                                        .map(|c| expand_tilde_path(&c))
+                                        .filter(|dir| dir.is_dir())
+                                        .or_else(dirs::home_dir)
+                                        .unwrap_or_else(|| PathBuf::from("."))
+                                });
+                            let Some(dest_dir) = local_cwd else {
+                                this.drop_hover = None;
+                                this.drop_cursor_pos = None;
+                                cx.notify();
+                                return;
+                            };
+                            let pos = this.drop_cursor_pos.take();
+                            this.drop_hover = None;
+                            this.portal_burst =
+                                Some((DropTarget::Terminal(pid.clone()), pos, Instant::now()));
+                            if drag.is_dir {
+                                this.show_toast(
+                                    "暂不支持整文件夹拖拽下载，请拖单个文件".to_string(),
+                                );
+                            } else {
+                                let mut ssh_panes = Vec::new();
+                                if let Some(g) = this.tabs.get(tab_idx) {
+                                    g.root.collect_ssh_panes(&mut ssh_panes);
+                                }
+                                if let Some((_, prof)) = ssh_panes.into_iter().next() {
+                                    let local_target = dest_dir.join(&drag.name);
+                                    this.queue_download_with_check(
+                                        prof,
+                                        drag.remote_path.clone(),
+                                        local_target,
+                                        drag.name.clone(),
+                                    );
+                                }
+                            }
+                            cx.notify();
+                        }
+                    }))
+                    // VS Code / Zed / iTerm2 style pane drag: keep the layout
+                    // 100% stationary during drag and show a crisp snap-preview
+                    // overlay; only commit the split/swap on drop (zero oscillation).
                     .on_drag_move(cx.listener(
                         move |this, ev: &DragMoveEvent<DragPane>, _, cx| {
                             if this.any_overlay_open() {
@@ -13045,18 +13333,6 @@ fn file_cells(
                             if !b.contains(&pos) {
                                 return;
                             }
-                            // Anti-flicker cooldown: after a live layout reflow, wait
-                            // 260ms AND require at least 28px of deliberate pointer
-                            // travel before triggering another reflow.
-                            if let Some((at, last_pos)) = this.pane_drag_cooldown {
-                                let dx = f32::from(pos.x) - f32::from(last_pos.x);
-                                let dy = f32::from(pos.y) - f32::from(last_pos.y);
-                                let dist = (dx * dx + dy * dy).sqrt();
-                                if at.elapsed() < Duration::from_millis(260) || dist < 28.0 {
-                                    cx.stop_propagation();
-                                    return;
-                                }
-                            }
                             let drag = ev.drag(cx);
                             let w = f32::from(b.size.width).max(1.0);
                             let h = f32::from(b.size.height).max(1.0);
@@ -13066,18 +13342,8 @@ fn file_cells(
                             let dr = 1.0 - fx;
                             let dt = fy;
                             let db = 1.0 - fy;
-                            let mut sorted = [dl, dr, dt, db];
-                            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                            let min_d = sorted[0];
-                            let second_d = sorted[1];
-                            // Corner hysteresis dead-zone: near a 45° diagonal boundary
-                            // where horizontal & vertical edges are nearly tied, hold the
-                            // current layout instead of flip-flopping!
-                            if min_d <= 0.30 && (second_d - min_d) < 0.08 {
-                                cx.stop_propagation();
-                                return;
-                            }
-                            let zone = if min_d > 0.30 {
+                            let min_d = dl.min(dr).min(dt).min(db);
+                            let zone = if min_d > 0.28 {
                                 DropZone::Center
                             } else if (min_d - dl).abs() < 1e-4 {
                                 DropZone::Left
@@ -13096,6 +13362,11 @@ fn file_cells(
                                     .map(|g| g.root.count())
                                     .unwrap_or(0);
                                 if pane_count != 2 || zone == DropZone::Center {
+                                    if this.pane_drop_target.is_some() {
+                                        this.pane_drop_target = None;
+                                        cx.notify();
+                                    }
+                                    cx.stop_propagation();
                                     return;
                                 }
                                 match this
@@ -13110,15 +13381,19 @@ fn file_cells(
                                 pane_id_swap.clone()
                             };
 
-                            let action_key = (effective_target.clone(), zone);
-                            if this.pane_drag_last_move.as_ref() == Some(&action_key) {
-                                cx.stop_propagation();
-                                return;
+                            let next_target = Some((effective_target, zone));
+                            if this.pane_drop_target != next_target {
+                                this.pane_drop_target = next_target;
+                                cx.notify();
                             }
-                            this.pane_drag_last_move = Some(action_key);
-                            this.pane_drag_cooldown = Some((Instant::now(), pos));
-                            this.pane_drop_target = None;
-
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .on_drop(cx.listener(move |this, drag: &DragPane, _, cx| {
+                        let target = this.pane_drop_target.take();
+                        this.pane_drag_last_move = None;
+                        this.pane_drag_cooldown = None;
+                        if let Some((effective_target, zone)) = target {
                             match zone {
                                 DropZone::Center => {
                                     if drag.pane_id != effective_target {
@@ -13162,14 +13437,7 @@ fn file_cells(
                                     );
                                 }
                             }
-                            cx.notify();
-                            cx.stop_propagation();
-                        },
-                    ))
-                    .on_drop(cx.listener(move |this, _drag: &DragPane, _, cx| {
-                        this.pane_drop_target = None;
-                        this.pane_drag_last_move = None;
-                        this.pane_drag_cooldown = None;
+                        }
                         cx.notify();
                     }))
                     // Drag a tab onto a pane to split it: the hovered
@@ -13918,95 +14186,45 @@ fn file_cells(
             })
             // Search icon + input box
             .child(
-                div()
-                    .id("term-search-input")
-                    .w(px(192.0))
-                    .h(px(26.0))
-                    .px_2()
-                    .rounded(px(6.0))
-                    .bg(p.bg_elevated)
-                    .border_1()
-                    .border_color(if active {
-                        p.border_strong
-                    } else {
-                        c(0x00000000)
-                    })
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .cursor_text()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.active_input = Some(ActiveField::TermSearch);
-                            let char_len = this.term_search_query.chars().count();
-                            if ev.click_count >= 2 && char_len > 0 {
-                                this.input_selected_all = true;
-                                this.input_sel_range = Some((0, char_len));
-                                this.term_search_selecting = false;
-                            } else {
-                                this.input_selected_all = false;
-                                this.input_sel_range = None;
-                                this.term_search_selecting = true;
-                                this.term_search_drag_start_x = f32::from(ev.position.x);
-                                // Approximate char index from right-anchored monospace text
-                                this.term_search_drag_anchor = char_len;
-                            }
-                            this.focus_handle.focus(window, cx);
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                        if !this.term_search_selecting {
-                            return;
-                        }
-                        let char_len = this.term_search_query.chars().count();
-                        if char_len == 0 {
-                            return;
-                        }
-                        let dx = f32::from(ev.position.x) - this.term_search_drag_start_x;
-                        if dx.abs() < 4.0 {
-                            return;
-                        }
-                        let delta_chars = (dx / 7.2).round() as isize;
-                        if delta_chars < 0 {
-                            let start = (char_len as isize + delta_chars).clamp(0, char_len as isize)
-                                as usize;
-                            this.input_sel_range = Some((start, char_len));
+                self.bind_input_mouse(
+                    div()
+                        .id("term-search-input")
+                        .w(px(192.0))
+                        .h(px(26.0))
+                        .px_2()
+                        .rounded(px(6.0))
+                        .bg(p.bg_elevated)
+                        .border_1()
+                        .border_color(if active {
+                            p.border_strong
                         } else {
-                            let end = (delta_chars as usize).min(char_len);
-                            this.input_sel_range = Some((0, end));
-                        }
-                        cx.notify();
-                    }))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            if this.term_search_selecting {
-                                this.term_search_selecting = false;
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .child(icon("icons/search.svg", 12.0, p.text_muted))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .font_family("Menlo")
-                            .text_size(px(12.0))
-                            .child(render_input_value(
-                                &self.term_search_query,
-                                "搜索终端日志…",
-                                active,
-                                false,
-                                self.cursor_blink_on,
-                                p,
-                                self.input_ime(ActiveField::TermSearch, cx),
-                            )),
-                    ),
+                            c(0x00000000)
+                        })
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .cursor_text()
+                        .child(icon("icons/search.svg", 12.0, p.text_muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .font_family("Menlo")
+                                .text_size(px(12.0))
+                                .child(render_input_value(
+                                    &self.term_search_query,
+                                    "搜索终端日志…",
+                                    active,
+                                    false,
+                                    self.cursor_blink_on,
+                                    p,
+                                    self.input_ime(ActiveField::TermSearch, cx),
+                                )),
+                        ),
+                    ActiveField::TermSearch,
+                    cx,
+                ),
             )
             // Match count badge
             .when(!count_text.is_empty(), |el| {
@@ -14993,18 +15211,24 @@ fn file_cells(
                             .gap_2()
                             .child(icon("icons/search.svg", 13.5, p.text_muted))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(px(12.5))
-                                    .child(render_input_value(
-                                        &self.palette_query,
-                                        "输入主机名或 IP 快速连接 (Enter 确认, Esc 关闭)...",
-                                        true,
-                                        false,
-                                        self.cursor_blink_on,
-                                        p,
-                                        self.input_ime(ActiveField::PaletteQuery, cx),
-                                    )),
+                                self.bind_input_mouse(
+                                    div()
+                                        .id("palette-query-input")
+                                        .flex_1()
+                                        .cursor_text()
+                                        .text_size(px(12.5))
+                                        .child(render_input_value(
+                                            &self.palette_query,
+                                            "输入主机名或 IP 快速连接 (Enter 确认, Esc 关闭)...",
+                                            true,
+                                            false,
+                                            self.cursor_blink_on,
+                                            p,
+                                            self.input_ime(ActiveField::PaletteQuery, cx),
+                                        )),
+                                    ActiveField::PaletteQuery,
+                                    cx,
+                                ),
                             ),
                     )
                     .child(rows),
@@ -15711,6 +15935,14 @@ impl Render for WeShellApp {
             if self.monitor.open && !multi_pane {
                 col = col.child(self.render_monitor_bar(p));
             }
+            let two_pane_edge_preview = if pane_count == 2 {
+                self.pane_drop_target
+                    .as_ref()
+                    .filter(|(_, z)| *z != DropZone::Center)
+                    .map(|(_, z)| *z)
+            } else {
+                None
+            };
             col = col.child(
                 div()
                     .relative()
@@ -15719,7 +15951,83 @@ impl Render for WeShellApp {
                     .min_h_0()
                     .flex()
                     .overflow_hidden()
-                    .child(panes_tree),
+                    .child(panes_tree)
+                    .when_some(two_pane_edge_preview, |el, zone| {
+                        let (label, preview_region) = match zone {
+                            DropZone::Left => (
+                                "松手改为左右分屏（左）",
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(gpui::relative(0.5))
+                                    .bg(p.accent_soft)
+                                    .border_r_2()
+                                    .border_color(p.accent),
+                            ),
+                            DropZone::Right => (
+                                "松手改为左右分屏（右）",
+                                div()
+                                    .absolute()
+                                    .right_0()
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(gpui::relative(0.5))
+                                    .bg(p.accent_soft)
+                                    .border_l_2()
+                                    .border_color(p.accent),
+                            ),
+                            DropZone::Top => (
+                                "松手改为上下分屏（上）",
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(gpui::relative(0.5))
+                                    .bg(p.accent_soft)
+                                    .border_b_2()
+                                    .border_color(p.accent),
+                            ),
+                            _ => (
+                                "松手改为上下分屏（下）",
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(gpui::relative(0.5))
+                                    .bg(p.accent_soft)
+                                    .border_t_2()
+                                    .border_color(p.accent),
+                            ),
+                        };
+                        el.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(preview_region)
+                                .child(
+                                    div()
+                                        .relative()
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded(px(8.0))
+                                        .bg(p.bg_surface)
+                                        .border_1()
+                                        .border_color(p.accent_border)
+                                        .shadow_md()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child(label),
+                                ),
+                        )
+                    }),
             );
             if self.compose_open {
                 let split_cnt = group.root.connected_count();
@@ -15794,11 +16102,27 @@ impl Render for WeShellApp {
                                 .items_center()
                                 .font_family("Menlo")
                                 .text_size(px(12.0))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.active_input = Some(ActiveField::ComposeInput);
-                                    this.focus_handle.focus(window, cx);
-                                    cx.notify();
-                                }))
+                                .cursor_text()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.active_input = Some(ActiveField::ComposeInput);
+                                        let char_len = this.compose_input.chars().count();
+                                        if ev.click_count >= 2 && char_len > 0 {
+                                            this.input_selected_all = true;
+                                            this.input_sel_range = Some((0, char_len));
+                                            this.input_drag_field = None;
+                                        } else {
+                                            this.input_selected_all = false;
+                                            this.input_sel_range = None;
+                                            this.input_drag_field = Some(ActiveField::ComposeInput);
+                                            this.input_drag_start_x = f32::from(ev.position.x);
+                                        }
+                                        this.focus_handle.focus(window, cx);
+                                        cx.notify();
+                                    }),
+                                )
                                 .child(render_input_value(
                                     &self.compose_input,
                                     "撰写广播命令，Enter 同步发送到选定会话…",
@@ -15989,6 +16313,45 @@ impl Render for WeShellApp {
             .flex()
             .flex_col()
             .bg(p.bg_base)
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                let Some(field) = this.input_drag_field else {
+                    return;
+                };
+                if this.active_input != Some(field) {
+                    this.input_drag_field = None;
+                    return;
+                }
+                let char_len = this
+                    .active_input_text()
+                    .map(|t| t.chars().count())
+                    .unwrap_or(0);
+                if char_len == 0 {
+                    return;
+                }
+                let dx = f32::from(ev.position.x) - this.input_drag_start_x;
+                if dx.abs() < 4.0 {
+                    return;
+                }
+                let delta_chars = (dx / 7.2).round() as isize;
+                if delta_chars < 0 {
+                    let start =
+                        (char_len as isize + delta_chars).clamp(0, char_len as isize) as usize;
+                    this.input_sel_range = Some((start, char_len));
+                } else {
+                    let end = (delta_chars as usize).min(char_len);
+                    this.input_sel_range = Some((0, end));
+                }
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.input_drag_field.is_some() {
+                        this.input_drag_field = None;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_file_drop_exit(cx.listener(|this, _event: &FileDropEvent, _, cx| {
                 if this.drop_hover.is_some() || this.drop_cursor_pos.is_some() {
                     this.drop_hover = None;

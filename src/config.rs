@@ -476,6 +476,63 @@ fn matches_pattern(alias: &str, pattern: &str) -> bool {
     alias == pattern
 }
 
+/// Returns true when an `~/.ssh/config` entry is a Git code-hosting endpoint
+/// (e.g. `github.com`, `ssh.github.com`, `gitlab.com`, `gitee.com`, `git@*`)
+/// rather than an interactive SSH shell host.
+pub fn is_git_hosting_ssh_entry(alias: &str, hostname: &str, username: &str) -> bool {
+    let a = alias.trim().to_ascii_lowercase();
+    let h = hostname.trim().to_ascii_lowercase();
+    let u = username.trim().to_ascii_lowercase();
+
+    const GIT_HOSTS: &[&str] = &[
+        "github.com",
+        "ssh.github.com",
+        "gitlab.com",
+        "altssh.gitlab.com",
+        "gitee.com",
+        "bitbucket.org",
+        "altssh.bitbucket.org",
+        "codeberg.org",
+        "git.sr.ht",
+        "ssh.dev.azure.com",
+        "vs-ssh.visualstudio.com",
+        "e.coding.net",
+        "codeup.aliyun.com",
+        "git.coding.net",
+        "git.code.tencent.com",
+        "git.weixin.qq.com",
+        "cnb.cool",
+    ];
+
+    let matches_git_domain = |s: &str| -> bool {
+        GIT_HOSTS.iter().any(|g| {
+            s == *g
+                || s.ends_with(&format!(".{g}"))
+                || s.starts_with(&format!("{g}-"))
+                || s.starts_with(&format!("{g}_"))
+        }) || s.starts_with("git-codecommit.")
+    };
+
+    if matches_git_domain(&h) || matches_git_domain(&a) {
+        return true;
+    }
+    if u == "git"
+        && (h.contains("git")
+            || a.contains("git")
+            || h.contains("github")
+            || a.contains("github")
+            || h.contains("gitlab")
+            || a.contains("gitlab")
+            || h.contains("gitee")
+            || a.contains("gitee")
+            || h.contains("codeup")
+            || a.contains("codeup"))
+    {
+        return true;
+    }
+    false
+}
+
 pub fn import_ssh_config() -> Vec<SessionProfile> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
@@ -586,6 +643,9 @@ pub fn import_ssh_config() -> Vec<SessionProfile> {
 
         let target_host = hostname.unwrap_or_else(|| alias.clone());
         let target_user = user.unwrap_or_else(|| default_user.clone());
+        if is_git_hosting_ssh_entry(&alias, &target_host, &target_user) {
+            continue;
+        }
         let key_path = identity_file.or_else(|| Some("~/.ssh/id_ed25519".to_string()));
 
         out.push(SessionProfile {
@@ -817,6 +877,19 @@ pub fn load_profiles() -> Vec<SessionProfile> {
                 p.password = Some(decrypt_password(&p.id, &raw));
             }
         }
+    }
+
+    // Prune previously auto-imported Git code-hosting entries (e.g. github.com,
+    // github.com-mikoyeah) from the `SSH Config 导入` group so they don't clutter
+    // the interactive SSH host sidebar.
+    let before_len = profiles.len();
+    profiles.retain(|p| {
+        !(p.id.starts_with("sshcfg-")
+            && p.group == "SSH Config 导入"
+            && is_git_hosting_ssh_entry(&p.name, &p.host, &p.username))
+    });
+    if profiles.len() != before_len {
+        let _ = save_profiles(&profiles);
     }
 
     if profiles.is_empty() {
@@ -1058,5 +1131,25 @@ mod tests {
         assert_eq!(dec.snippets.len(), bundle.snippets.len());
 
         assert!(import_encrypted_sync_bundle(&enc, "wrong-pass").is_err());
+    }
+
+    #[test]
+    fn git_hosting_ssh_entries_are_filtered() {
+        assert!(is_git_hosting_ssh_entry("github.com", "ssh.github.com", "git"));
+        assert!(is_git_hosting_ssh_entry(
+            "github.com-mikoyeah",
+            "ssh.github.com",
+            "git"
+        ));
+        assert!(is_git_hosting_ssh_entry("gitlab.com", "gitlab.com", "git"));
+        assert!(is_git_hosting_ssh_entry("gitee", "gitee.com", "git"));
+        assert!(is_git_hosting_ssh_entry(
+            "my-gitlab",
+            "git.internal.corp",
+            "git"
+        ));
+        assert!(!is_git_hosting_ssh_entry("dev82", "10.216.10.82", "root"));
+        assert!(!is_git_hosting_ssh_entry("comp", "10.144.144.6", "znroot"));
+        assert!(!is_git_hosting_ssh_entry("no1", "82.156.136.111", "root"));
     }
 }
