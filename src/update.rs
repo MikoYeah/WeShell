@@ -72,6 +72,26 @@ pub struct UpdateInfo {
     pub sha256: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ReleaseEntry {
+    /// Release version without leading `v`, e.g. `0.1.1`.
+    pub version: String,
+    /// Release date formatted as `YYYY-MM-DD`, if provided by GitHub.
+    pub published_at: String,
+    /// Release notes markdown body.
+    pub notes: String,
+    /// GitHub Release page URL.
+    pub html_url: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateCheckOutcome {
+    /// Strictly newer release available for upgrade, if any.
+    pub update: Option<UpdateInfo>,
+    /// All published WeShell releases ordered newest-first (for cumulative changelog).
+    pub releases: Vec<ReleaseEntry>,
+}
+
 #[derive(Deserialize)]
 struct GhRelease {
     tag_name: String,
@@ -79,6 +99,10 @@ struct GhRelease {
     draft: bool,
     #[serde(default)]
     prerelease: bool,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
     #[serde(default)]
     body: Option<String>,
     #[serde(default)]
@@ -212,22 +236,56 @@ fn pick_latest_weshell_release(releases: &[GhRelease]) -> Option<&GhRelease> {
         .map(|(r, _)| r)
 }
 
-/// Check GitHub for a newer published release. `Ok(None)` = up to
-/// date. Blocking (curl); call from a worker thread.
-pub fn check_for_update() -> Result<Option<UpdateInfo>, String> {
+/// Collect all published WeShell releases ordered newest-first.
+fn collect_weshell_releases(releases: &[GhRelease]) -> Vec<ReleaseEntry> {
+    let mut entries: Vec<(Vec<u64>, ReleaseEntry)> = releases
+        .iter()
+        .filter(|r| !r.draft && !r.prerelease)
+        .filter_map(|r| {
+            let ver = extract_weshell_version(&r.tag_name, true)?;
+            let date = r
+                .published_at
+                .as_deref()
+                .and_then(|s| s.split('T').next())
+                .unwrap_or("")
+                .to_string();
+            let html_url = r.html_url.clone().unwrap_or_else(|| {
+                format!("https://github.com/{RELEASE_REPO}/releases/tag/{}", r.tag_name)
+            });
+            Some((
+                version_parts(&ver),
+                ReleaseEntry {
+                    version: ver,
+                    published_at: date,
+                    notes: r.body.clone().unwrap_or_default(),
+                    html_url,
+                },
+            ))
+        })
+        .collect();
+    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    entries.into_iter().map(|(_, e)| e).collect()
+}
+
+/// Check GitHub for a newer published release AND return the cumulative
+/// published release history (newest-first). Blocking (curl); call from a
+/// worker thread.
+pub fn check_for_update_with_history() -> Result<UpdateCheckOutcome, String> {
     let body = curl_get(&update_api_url())?;
-    let mut info = if let Ok(list) = serde_json::from_slice::<Vec<GhRelease>>(&body) {
-        match pick_latest_weshell_release(&list) {
+    let (mut info, releases) = if let Ok(list) = serde_json::from_slice::<Vec<GhRelease>>(&body) {
+        let history = collect_weshell_releases(&list);
+        let latest = match pick_latest_weshell_release(&list) {
             Some(rel) => update_from_release(rel)?,
             None => None,
-        }
+        };
+        (latest, history)
     } else {
         let rel: GhRelease = serde_json::from_slice(&body)
             .map_err(|e| format!("解析更新信息失败：{e}"))?;
-        update_from_release(&rel)?
+        let history = collect_weshell_releases(std::slice::from_ref(&rel));
+        let latest = update_from_release(&rel)?;
+        (latest, history)
     };
-    // Older API responses lack asset digests: fall back to the
-    // release's SHA256SUMS.txt (same directory as the asset).
     if let Some(info) = &mut info {
         if info.sha256.is_none() {
             if let Some(base) = info.asset_url.rsplit_once('/').map(|(b, _)| b.to_string()) {
@@ -237,7 +295,17 @@ pub fn check_for_update() -> Result<Option<UpdateInfo>, String> {
             }
         }
     }
-    Ok(info)
+    Ok(UpdateCheckOutcome {
+        update: info,
+        releases,
+    })
+}
+
+/// Check GitHub for a newer published release. `Ok(None)` = up to
+/// date. Blocking (curl); call from a worker thread.
+#[allow(dead_code)]
+pub fn check_for_update() -> Result<Option<UpdateInfo>, String> {
+    check_for_update_with_history().map(|o| o.update)
 }
 
 fn parse_sha256sums(text: &str, asset_name: &str) -> Option<String> {

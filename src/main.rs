@@ -49,7 +49,7 @@ use terminal_view::{
     TerminalTab,
 };
 use theme::{all_themes, theme_for, AppTheme, CursorStyle, IpDisplayMode, ThemeId};
-use update::{UpdateInfo, CURRENT_VERSION};
+use update::{ReleaseEntry, UpdateCheckOutcome, UpdateInfo, CURRENT_VERSION};
 use uuid::Uuid;
 
 fn c(hex_rgba: u32) -> Hsla {
@@ -689,7 +689,7 @@ enum UpdateUiState {
 
 enum UpdateEvent {
     Checked {
-        result: Result<Option<UpdateInfo>, String>,
+        result: Result<UpdateCheckOutcome, String>,
         manual: bool,
     },
     Progress(u64, u64),
@@ -1431,6 +1431,8 @@ pub(crate) struct WeShellApp {
     settings_section: SettingsSection,
     /// In-app update state + worker event channel.
     update_state: UpdateUiState,
+    /// Cumulative published release notes (newest-first) fetched from GitHub Releases.
+    update_releases: Vec<ReleaseEntry>,
     update_tx: std::sync::mpsc::Sender<UpdateEvent>,
     update_rx: Receiver<UpdateEvent>,
     /// The "恢复默认设置" two-step confirmation dialog is open.
@@ -1812,7 +1814,7 @@ impl WeShellApp {
         {
             let tx = update_tx.clone();
             std::thread::spawn(move || {
-                let result = update::check_for_update();
+                let result = update::check_for_update_with_history();
                 let _ = tx.send(UpdateEvent::Checked {
                     result,
                     manual: false,
@@ -1854,6 +1856,7 @@ impl WeShellApp {
             settings_close_at: None,
             settings_section: SettingsSection::Appearance,
             update_state: UpdateUiState::Idle,
+            update_releases: Vec::new(),
             update_tx,
             update_rx,
             reset_prefs_confirm: false,
@@ -2229,19 +2232,26 @@ impl WeShellApp {
                 while let Ok(ev) = app.update_rx.try_recv() {
                     match ev {
                         UpdateEvent::Checked { result, manual } => match result {
-                            Ok(Some(info)) => {
-                                if !manual {
-                                    app.show_toast(format!(
-                                        "发现新版本 v{}，在设置 → 关于里升级",
-                                        info.version
-                                    ));
+                            Ok(outcome) => {
+                                if !outcome.releases.is_empty() {
+                                    app.update_releases = outcome.releases;
                                 }
-                                app.update_state = UpdateUiState::Available(info);
-                            }
-                            Ok(None) => {
-                                app.update_state = UpdateUiState::UpToDate;
-                                if manual {
-                                    app.show_toast("已是最新版本".to_string());
+                                match outcome.update {
+                                    Some(info) => {
+                                        if !manual {
+                                            app.show_toast(format!(
+                                                "发现新版本 v{}，在设置 → 关于里升级",
+                                                info.version
+                                            ));
+                                        }
+                                        app.update_state = UpdateUiState::Available(info);
+                                    }
+                                    None => {
+                                        app.update_state = UpdateUiState::UpToDate;
+                                        if manual {
+                                            app.show_toast("已是最新版本".to_string());
+                                        }
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -2577,7 +2587,7 @@ impl WeShellApp {
         self.update_state = UpdateUiState::Checking;
         let tx = self.update_tx.clone();
         std::thread::spawn(move || {
-            let result = update::check_for_update();
+            let result = update::check_for_update_with_history();
             let _ = tx.send(UpdateEvent::Checked {
                 result,
                 manual: true,
@@ -8199,7 +8209,187 @@ fn file_cells(
     /// IP display, drawer position, local-files toggle and the download
     /// directory all go back to defaults — so it must never happen on a
     /// single stray click.
-    /// Standalone compact update dialog opened from the bottom-right version text.
+    /// Render cumulative GitHub Releases changelog (newest-first) with clean
+    /// Markdown-lite formatting (headings, bullet points, version badges, dates).
+    fn render_release_history_list(
+        &self,
+        scroll_id: &'static str,
+        max_h: f32,
+        p: AppTheme,
+    ) -> gpui::AnyElement {
+        let strip_md = |s: &str| -> String {
+            s.replace("**", "").replace('`', "")
+        };
+
+        if self.update_releases.is_empty() {
+            let empty_msg = if matches!(self.update_state, UpdateUiState::Checking) {
+                "正在拉取版本更新记录…"
+            } else {
+                "暂无版本记录，点击检查更新以获取历史版本说明。"
+            };
+            return div()
+                .w_full()
+                .py(px(14.0))
+                .px(px(12.0))
+                .rounded(px(8.0))
+                .bg(p.bg_base)
+                .border_1()
+                .border_color(p.border_subtle)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.5))
+                .text_color(p.text_muted)
+                .child(empty_msg)
+                .into_any_element();
+        }
+
+        let mut list = div()
+            .id(scroll_id)
+            .w_full()
+            .max_h(px(max_h))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(10.0));
+
+        for rel in &self.update_releases {
+            let is_current = rel.version == CURRENT_VERSION;
+            let is_newer_ver = update::is_newer(&rel.version, CURRENT_VERSION);
+
+            let mut notes_col = div().flex().flex_col().gap(px(4.0));
+            let trimmed_body = rel.notes.trim();
+            if trimmed_body.is_empty() {
+                notes_col = notes_col.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(p.text_muted)
+                        .child("常规功能优化与稳定性改进。"),
+                );
+            } else {
+                for raw_line in trimmed_body.lines() {
+                    let line = raw_line.trim();
+                    if line.is_empty() || line == "---" || line == "***" || line.starts_with("```") {
+                        continue;
+                    }
+                    if let Some(h) = line
+                        .strip_prefix("### ")
+                        .or_else(|| line.strip_prefix("## "))
+                        .or_else(|| line.strip_prefix("# "))
+                    {
+                        notes_col = notes_col.child(
+                            div()
+                                .pt(px(3.0))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .child(strip_md(h)),
+                        );
+                    } else if let Some(item) = line
+                        .strip_prefix("- ")
+                        .or_else(|| line.strip_prefix("* "))
+                    {
+                        notes_col = notes_col.child(
+                            div()
+                                .pl(px(4.0))
+                                .flex()
+                                .items_start()
+                                .gap(px(6.0))
+                                .text_size(px(11.5))
+                                .text_color(p.text_secondary)
+                                .child(div().text_color(p.text_muted).child("•"))
+                                .child(div().flex_1().min_w_0().child(strip_md(item))),
+                        );
+                    } else {
+                        notes_col = notes_col.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(p.text_secondary)
+                                .child(strip_md(line)),
+                        );
+                    }
+                }
+            }
+
+            let card = div()
+                .w_full()
+                .p(px(11.0))
+                .rounded(px(8.0))
+                .bg(p.bg_base)
+                .border_1()
+                .border_color(if is_newer_ver {
+                    p.accent_border
+                } else {
+                    p.border_subtle
+                })
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .font_family("Menlo")
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(format!("v{}", rel.version)),
+                                )
+                                .when(is_current, |el| {
+                                    el.child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded_full()
+                                            .bg(c(0x16a34a1a))
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c(0x16a34aff))
+                                            .child("当前版本"),
+                                    )
+                                })
+                                .when(is_newer_ver, |el| {
+                                    el.child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded_full()
+                                            .bg(p.accent_soft)
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.accent)
+                                            .child("新版本"),
+                                    )
+                                }),
+                        )
+                        .when(!rel.published_at.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .font_family("Menlo")
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_muted)
+                                    .child(rel.published_at.clone()),
+                            )
+                        }),
+                )
+                .child(notes_col);
+
+            list = list.child(card);
+        }
+
+        list.into_any_element()
+    }
+
+    /// Standalone update & changelog dialog opened from the bottom-right version text.
     fn render_update_modal(&self, p: AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let spinner = spinner_char(self.spinner_frame);
         let status_block: gpui::AnyElement = match &self.update_state {
@@ -8498,7 +8688,7 @@ fn file_cells(
             swallow_mouse_events(
                 div()
                     .id("update-modal-card")
-                    .w(px(360.0))
+                    .w(px(460.0))
                     .rounded(px(12.0))
                     .bg(p.bg_surface)
                     .border_1()
@@ -8508,7 +8698,7 @@ fn file_cells(
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(14.0))
+                    .gap(px(12.0))
                     .on_click(cx.listener(|_, _, _, cx| {
                         cx.stop_propagation();
                     }))
@@ -8543,17 +8733,17 @@ fn file_cells(
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .size(px(48.0))
-                                    .rounded(px(12.0))
+                                    .size(px(44.0))
+                                    .rounded(px(11.0))
                                     .bg(p.accent)
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(icon("icons/logo-mark.svg", 24.0, p.on_accent)),
+                                    .child(icon("icons/logo-mark.svg", 22.0, p.on_accent)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(16.0))
+                                    .text_size(px(15.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
                                     .child("WeShell"),
@@ -8567,7 +8757,45 @@ fn file_cells(
                             ),
                     )
                     .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
-                    .child(status_block),
+                    .child(status_block)
+                    .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_muted)
+                                    .child(format!(
+                                        "版本更新记录{}",
+                                        if self.update_releases.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!("（共 {} 个版本）", self.update_releases.len())
+                                        }
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("um-open-releases")
+                                    .text_size(px(11.0))
+                                    .text_color(p.accent)
+                                    .hover(|s| s.opacity(0.8))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|_, _, _, _| {
+                                        open_url_in_browser(&format!(
+                                            "https://github.com/{}/releases",
+                                            update::RELEASE_REPO
+                                        ));
+                                    }))
+                                    .child("GitHub Releases ↗"),
+                            ),
+                    )
+                    .child(self.render_release_history_list("um-release-history", 210.0, p)),
             ),
         )
     }
@@ -9199,67 +9427,43 @@ fn file_cells(
                 .child(label)
         };
 
-        // ---- General: host address display choices ----
+        // ---- General: single-row host address display segmented control ----
         let ip_options = [
             (IpDisplayMode::Full, "完整显示", "host@203.0.113.8"),
             (IpDisplayMode::Masked, "IP 脱敏", "host@203.***.***.8"),
             (IpDisplayMode::NameOnly, "仅显示名称", "production"),
         ];
-        let mut ip_rows = div().flex().flex_col();
-        for (i, (mode, label, example)) in ip_options.into_iter().enumerate() {
-            let selected = self.ip_mode == mode;
-            if i > 0 {
-                ip_rows = ip_rows.child(divider());
-            }
-            ip_rows = ip_rows.child(
-                div()
-                    .id(SharedString::from(format!("settings-ip-{label}")))
-                    .h(px(54.0))
-                    .px(px(6.0))
-                    .rounded(px(7.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(20.0))
-                    .hover(|s| s.bg(p.bg_hover))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.ip_mode = mode;
-                        this.save_prefs();
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_primary)
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(p.text_muted)
-                                    .child(example),
-                            ),
+        let ip_idx = ip_options
+            .iter()
+            .position(|&(m, _, _)| m == self.ip_mode)
+            .unwrap_or(0);
+        let ip_example = ip_options[ip_idx].2;
+        let ip_seg = seg_control(
+            "settings-seg-ip-mode",
+            ip_idx,
+            78.0,
+            ip_options
+                .into_iter()
+                .map(|(mode, label, _)| {
+                    seg_item(
+                        format!("settings-ip-{label}"),
+                        label.to_string(),
+                        78.0,
+                        self.ip_mode == mode,
+                        Box::new(move |this: &mut Self, _| {
+                            this.ip_mode = mode;
+                            this.save_prefs();
+                        }),
                     )
-                    .child(
-                        div()
-                            .w(px(18.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(selected, |el| {
-                                el.child(icon("icons/check.svg", 15.0, mono_ink))
-                            }),
-                    ),
-            );
-        }
+                    .into_any_element()
+                })
+                .collect(),
+        );
+        let ip_rows = row(
+            "主机地址显示",
+            &format!("示例：{ip_example}（仅影响界面展示，不改变连接地址）"),
+            ip_seg.into_any_element(),
+        );
 
         // ---- Appearance: 2x2 visual mini-window theme preview gallery ----
         let themes = all_themes();
@@ -9838,7 +10042,7 @@ fn file_cells(
                 .child(group(
                     Some("主机显示"),
                     ip_rows.into_any_element(),
-                    Some("主机地址的显示方式，只影响界面展示，不改变实际连接地址。"),
+                    None,
                 ))
                 .child(group(
                     Some("SSH 配置与安全"),
@@ -10492,6 +10696,18 @@ fn file_cells(
                         ),
                 )
                 .child(group(Some("软件更新"), update_body, None))
+                .child(group(
+                    Some("版本历史与更新说明"),
+                    div()
+                        .pt(px(10.0))
+                        .child(self.render_release_history_list(
+                            "settings-release-history",
+                            220.0,
+                            p,
+                        ))
+                        .into_any_element(),
+                    None,
+                ))
                 .into_any_element(),
         };
 
