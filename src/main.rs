@@ -274,6 +274,16 @@ impl PaneNode {
         }
     }
 
+    fn other_id(&self, exclude: &str) -> Option<String> {
+        match self {
+            PaneNode::Leaf(t) => (t.id != exclude).then(|| t.id.clone()),
+            PaneNode::Split { first, second, .. } => {
+                first.other_id(exclude).or_else(|| second.other_id(exclude))
+            }
+            PaneNode::Empty => None,
+        }
+    }
+
     fn find(&self, id: &str) -> Option<&TerminalTab> {
         match self {
             PaneNode::Leaf(t) => (t.id == id).then_some(t),
@@ -8688,7 +8698,7 @@ fn file_cells(
             swallow_mouse_events(
                 div()
                     .id("update-modal-card")
-                    .w(px(460.0))
+                    .w(px(360.0))
                     .rounded(px(12.0))
                     .bg(p.bg_surface)
                     .border_1()
@@ -8698,7 +8708,7 @@ fn file_cells(
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(12.0))
+                    .gap(px(14.0))
                     .on_click(cx.listener(|_, _, _, cx| {
                         cx.stop_propagation();
                     }))
@@ -8733,17 +8743,17 @@ fn file_cells(
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .size(px(44.0))
-                                    .rounded(px(11.0))
+                                    .size(px(48.0))
+                                    .rounded(px(12.0))
                                     .bg(p.accent)
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(icon("icons/logo-mark.svg", 22.0, p.on_accent)),
+                                    .child(icon("icons/logo-mark.svg", 24.0, p.on_accent)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(15.5))
+                                    .text_size(px(16.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
                                     .child("WeShell"),
@@ -8757,45 +8767,7 @@ fn file_cells(
                             ),
                     )
                     .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
-                    .child(status_block)
-                    .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_muted)
-                                    .child(format!(
-                                        "版本更新记录{}",
-                                        if self.update_releases.is_empty() {
-                                            String::new()
-                                        } else {
-                                            format!("（共 {} 个版本）", self.update_releases.len())
-                                        }
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("um-open-releases")
-                                    .text_size(px(11.0))
-                                    .text_color(p.accent)
-                                    .hover(|s| s.opacity(0.8))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|_, _, _, _| {
-                                        open_url_in_browser(&format!(
-                                            "https://github.com/{}/releases",
-                                            update::RELEASE_REPO
-                                        ));
-                                    }))
-                                    .child("GitHub Releases ↗"),
-                            ),
-                    )
-                    .child(self.render_release_history_list("um-release-history", 210.0, p)),
+                    .child(status_block),
             ),
         )
     }
@@ -10696,18 +10668,6 @@ fn file_cells(
                         ),
                 )
                 .child(group(Some("软件更新"), update_body, None))
-                .child(group(
-                    Some("版本历史与更新说明"),
-                    div()
-                        .pt(px(10.0))
-                        .child(self.render_release_history_list(
-                            "settings-release-history",
-                            220.0,
-                            p,
-                        ))
-                        .into_any_element(),
-                    None,
-                ))
                 .into_any_element(),
         };
 
@@ -11289,9 +11249,11 @@ fn file_cells(
                         this.handle_dropped_paths(vec![drag.path.clone()]);
                         cx.notify();
                     }))
-                    // Drag a pane by its title bar onto another pane:
-                    // - Center: swap their positions
-                    // - Top / Bottom / Left / Right edge: re-dock & change split direction
+                    // Drag a pane by its title bar to re-dock or swap:
+                    // - Closest outer edge (35% band): re-dock Left/Right/Top/Bottom
+                    //   (flips horizontal <-> vertical cleanly; in a 2-pane split,
+                    //   dragging even onto the pane's own edge re-docks against its sibling!)
+                    // - Center: swap positions with the target pane
                     .on_drag_move(cx.listener(
                         move |this, ev: &DragMoveEvent<DragPane>, _, cx| {
                             if this.any_overlay_open() {
@@ -11312,28 +11274,48 @@ fn file_cells(
                                 return;
                             }
                             let drag = ev.drag(cx);
-                            if drag.pane_id == pane_id_swap {
-                                if this.pane_drop_target.is_some() {
-                                    this.pane_drop_target = None;
-                                    cx.notify();
-                                }
-                                return;
-                            }
                             let w = f32::from(b.size.width).max(1.0);
                             let h = f32::from(b.size.height).max(1.0);
-                            let fx = (f32::from(pos.x) - f32::from(b.origin.x)) / w;
-                            let fy = (f32::from(pos.y) - f32::from(b.origin.y)) / h;
-                            let zone = if fy < 0.28 {
-                                DropZone::Top
-                            } else if fy > 0.72 {
-                                DropZone::Bottom
-                            } else if fx < 0.28 {
-                                DropZone::Left
-                            } else if fx > 0.72 {
-                                DropZone::Right
-                            } else {
+                            let fx = ((f32::from(pos.x) - f32::from(b.origin.x)) / w).clamp(0.0, 1.0);
+                            let fy = ((f32::from(pos.y) - f32::from(b.origin.y)) / h).clamp(0.0, 1.0);
+                            // Closest-edge selection so wide horizontal panes never let
+                            // Top/Bottom steal Left/Right drops.
+                            let dl = fx;
+                            let dr = 1.0 - fx;
+                            let dt = fy;
+                            let db = 1.0 - fy;
+                            let min_d = dl.min(dr).min(dt).min(db);
+                            let zone = if min_d > 0.34 {
                                 DropZone::Center
+                            } else if (min_d - dl).abs() < 1e-4 {
+                                DropZone::Left
+                            } else if (min_d - dr).abs() < 1e-4 {
+                                DropZone::Right
+                            } else if (min_d - dt).abs() < 1e-4 {
+                                DropZone::Top
+                            } else {
+                                DropZone::Bottom
                             };
+
+                            if drag.pane_id == pane_id_swap {
+                                // On the pane's own surface: ignore Center, but allow
+                                // Left/Right/Top/Bottom edge drops when there are 2 panes
+                                // so dragging a bottom pane to the right edge immediately
+                                // flips Top/Bottom into Left/Right.
+                                let pane_count = this
+                                    .tabs
+                                    .get(tab_idx)
+                                    .map(|g| g.root.count())
+                                    .unwrap_or(0);
+                                if pane_count != 2 || zone == DropZone::Center {
+                                    if this.pane_drop_target.is_some() {
+                                        this.pane_drop_target = None;
+                                        cx.notify();
+                                    }
+                                    return;
+                                }
+                            }
+
                             let next = Some((pane_id_swap.clone(), zone));
                             if this.pane_drop_target != next {
                                 this.pane_drop_target = next;
@@ -11347,51 +11329,69 @@ fn file_cells(
                             return;
                         }
                         let target = this.pane_drop_target.take();
-                        if drag.pane_id != pane_id_swap_drop {
-                            let zone = target
-                                .filter(|(id, _)| id == &pane_id_swap_drop)
-                                .map(|(_, z)| z)
-                                .unwrap_or(DropZone::Center);
-                            match zone {
-                                DropZone::Center => {
-                                    this.swap_panes(tab_idx, &drag.pane_id, &pane_id_swap_drop);
+                        let Some((target_id, zone)) = target.filter(|(id, _)| id == &pane_id_swap_drop)
+                        else {
+                            cx.notify();
+                            return;
+                        };
+                        // If dropped on an edge of the pane itself in a 2-pane split,
+                        // resolve the sibling pane as the re-dock anchor.
+                        let effective_target = if drag.pane_id == target_id {
+                            match this
+                                .tabs
+                                .get(tab_idx)
+                                .and_then(|g| g.root.other_id(&drag.pane_id))
+                            {
+                                Some(sibling) => sibling,
+                                None => {
+                                    cx.notify();
+                                    return;
                                 }
-                                DropZone::Left => {
-                                    this.move_pane_to_edge(
-                                        tab_idx,
-                                        &drag.pane_id,
-                                        &pane_id_swap_drop,
-                                        SplitDir::Horizontal,
-                                        true,
-                                    );
+                            }
+                        } else {
+                            target_id
+                        };
+                        match zone {
+                            DropZone::Center => {
+                                if drag.pane_id != effective_target {
+                                    this.swap_panes(tab_idx, &drag.pane_id, &effective_target);
                                 }
-                                DropZone::Right => {
-                                    this.move_pane_to_edge(
-                                        tab_idx,
-                                        &drag.pane_id,
-                                        &pane_id_swap_drop,
-                                        SplitDir::Horizontal,
-                                        false,
-                                    );
-                                }
-                                DropZone::Top => {
-                                    this.move_pane_to_edge(
-                                        tab_idx,
-                                        &drag.pane_id,
-                                        &pane_id_swap_drop,
-                                        SplitDir::Vertical,
-                                        true,
-                                    );
-                                }
-                                DropZone::Bottom => {
-                                    this.move_pane_to_edge(
-                                        tab_idx,
-                                        &drag.pane_id,
-                                        &pane_id_swap_drop,
-                                        SplitDir::Vertical,
-                                        false,
-                                    );
-                                }
+                            }
+                            DropZone::Left => {
+                                this.move_pane_to_edge(
+                                    tab_idx,
+                                    &drag.pane_id,
+                                    &effective_target,
+                                    SplitDir::Horizontal,
+                                    true,
+                                );
+                            }
+                            DropZone::Right => {
+                                this.move_pane_to_edge(
+                                    tab_idx,
+                                    &drag.pane_id,
+                                    &effective_target,
+                                    SplitDir::Horizontal,
+                                    false,
+                                );
+                            }
+                            DropZone::Top => {
+                                this.move_pane_to_edge(
+                                    tab_idx,
+                                    &drag.pane_id,
+                                    &effective_target,
+                                    SplitDir::Vertical,
+                                    true,
+                                );
+                            }
+                            DropZone::Bottom => {
+                                this.move_pane_to_edge(
+                                    tab_idx,
+                                    &drag.pane_id,
+                                    &effective_target,
+                                    SplitDir::Vertical,
+                                    false,
+                                );
                             }
                         }
                         cx.notify();
@@ -11851,45 +11851,78 @@ fn file_cells(
                             p,
                         ))
                     })
-                    // Pane-drag hover: Center swaps positions; 4 edges re-dock & change split direction.
+                    // Pane-drag hover: VS Code style half-pane preview for 4 edges,
+                    // full-pane highlight for Center swap.
                     .when(pane_drop_here.is_some(), |el| {
                         let zone = pane_drop_here.unwrap().1;
                         let (label, edge) = match zone {
-                            DropZone::Left => ("松手移到左侧", 0),
-                            DropZone::Right => ("松手移到右侧", 1),
-                            DropZone::Top => ("松手移到上方", 2),
-                            DropZone::Bottom => ("松手移到下方", 3),
+                            DropZone::Left => ("松手改为左右分屏（左）", 0),
+                            DropZone::Right => ("松手改为左右分屏（右）", 1),
+                            DropZone::Top => ("松手改为上下分屏（上）", 2),
+                            DropZone::Bottom => ("松手改为上下分屏（下）", 3),
                             DropZone::Center => ("松手交换位置", 4),
+                        };
+                        let preview_region = match edge {
+                            0 => div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(gpui::relative(0.5))
+                                .bg(p.accent_soft)
+                                .border_r_2()
+                                .border_color(p.accent),
+                            1 => div()
+                                .absolute()
+                                .right_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(gpui::relative(0.5))
+                                .bg(p.accent_soft)
+                                .border_l_2()
+                                .border_color(p.accent),
+                            2 => div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(gpui::relative(0.5))
+                                .bg(p.accent_soft)
+                                .border_b_2()
+                                .border_color(p.accent),
+                            3 => div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .h(gpui::relative(0.5))
+                                .bg(p.accent_soft)
+                                .border_t_2()
+                                .border_color(p.accent),
+                            _ => div()
+                                .absolute()
+                                .inset_0()
+                                .bg(p.accent_soft)
+                                .border_2()
+                                .border_color(p.accent),
                         };
                         let overlay = div()
                             .absolute()
                             .size_full()
-                            .bg(p.accent_soft)
-                            .border_1()
-                            .border_color(p.accent)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when(edge == 0, |d| {
-                                d.child(div().absolute().left_0().top_0().bottom_0().w(px(4.0)).bg(p.accent))
-                            })
-                            .when(edge == 1, |d| {
-                                d.child(div().absolute().right_0().top_0().bottom_0().w(px(4.0)).bg(p.accent))
-                            })
-                            .when(edge == 2, |d| {
-                                d.child(div().absolute().top_0().left_0().right_0().h(px(4.0)).bg(p.accent))
-                            })
-                            .when(edge == 3, |d| {
-                                d.child(div().absolute().bottom_0().left_0().right_0().h(px(4.0)).bg(p.accent))
-                            })
+                            .child(preview_region)
                             .child(
                                 div()
+                                    .relative()
                                     .px_3()
-                                    .py_2()
+                                    .py_1p5()
                                     .rounded(px(8.0))
                                     .bg(p.bg_surface)
                                     .border_1()
                                     .border_color(p.accent_border)
+                                    .shadow_md()
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.text_primary)
