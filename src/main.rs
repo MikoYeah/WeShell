@@ -15,11 +15,12 @@ use backend::{
     TransferControl, TransferDirection, TransferProgress, TransferRecord, TransferState,
 };
 use config::{
-    clear_known_hosts, delete_profile_secret, format_host, format_port_forward_specs,
-    import_ssh_config, load_known_hosts, load_preferences, load_profiles, load_snippets,
-    load_transfer_history, parse_port_forward_specs, save_preferences, save_profiles,
-    save_snippets, save_transfer_history, session_logs_dir, AuthMethod, DrawerPosition,
-    HighlightRule, Preferences, SessionKind, SessionProfile, UserSnippet,
+    clear_known_hosts, default_context_menu_items, delete_profile_secret, format_host,
+    format_port_forward_specs, import_ssh_config, load_known_hosts, load_preferences,
+    load_profiles, load_snippets, load_transfer_history, parse_port_forward_specs,
+    save_preferences, save_profiles, save_snippets, save_transfer_history, session_logs_dir,
+    AuthMethod, ContextMenuAction, ContextMenuItemPref, DrawerPosition, HighlightRule,
+    Preferences, RightClickMode, SessionKind, SessionProfile, UserSnippet,
 };
 use gpui::{
     div, point, prelude::*, px, rgba, size, svg, AnimationExt, App, Bounds, ClipboardItem, Context,
@@ -1409,6 +1410,9 @@ pub(crate) struct WeShellApp {
     highlight_rules: Vec<HighlightRule>,
     session_logging: bool,
     strict_host_key: bool,
+    copy_on_select: bool,
+    right_click_mode: RightClickMode,
+    context_menu_items: Vec<ContextMenuItemPref>,
     compose_open: bool,
     compose_input: String,
     compose_scope: BroadcastScope,
@@ -1817,6 +1821,13 @@ impl WeShellApp {
             highlight_rules: prefs.highlight_rules,
             session_logging: prefs.session_logging,
             strict_host_key: prefs.strict_host_key,
+            copy_on_select: prefs.copy_on_select,
+            right_click_mode: prefs.right_click_mode,
+            context_menu_items: if prefs.context_menu_items.is_empty() {
+                default_context_menu_items()
+            } else {
+                prefs.context_menu_items
+            },
             compose_open: false,
             compose_input: String::new(),
             compose_scope: BroadcastScope::CurrentTabSplits,
@@ -2435,6 +2446,9 @@ impl WeShellApp {
             highlight_rules: self.highlight_rules.clone(),
             session_logging: self.session_logging,
             strict_host_key: self.strict_host_key,
+            copy_on_select: self.copy_on_select,
+            right_click_mode: self.right_click_mode,
+            context_menu_items: self.context_menu_items.clone(),
         });
     }
 
@@ -2487,6 +2501,9 @@ impl WeShellApp {
         self.highlight_rules = d.highlight_rules;
         self.session_logging = d.session_logging;
         self.strict_host_key = d.strict_host_key;
+        self.copy_on_select = d.copy_on_select;
+        self.right_click_mode = d.right_click_mode;
+        self.context_menu_items = d.context_menu_items;
         self.save_prefs();
     }
 
@@ -9813,6 +9830,342 @@ fn file_cells(
                             .into_any_element(),
                         None,
                     ))
+                    .child(group(
+                        Some("鼠标与剪贴板"),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(row(
+                                "选中即自动复制",
+                                "拖选或双击选词松手后自动复制到剪贴板（iTerm2 / Xshell 风格）。",
+                                div()
+                                    .id("pref-copy-on-select")
+                                    .w(px(36.0))
+                                    .h(px(20.0))
+                                    .p(px(2.0))
+                                    .rounded(px(999.0))
+                                    .bg(if self.copy_on_select {
+                                        p.accent
+                                    } else {
+                                        p.bg_elevated
+                                    })
+                                    .border_1()
+                                    .border_color(if self.copy_on_select {
+                                        p.accent
+                                    } else {
+                                        p.border_strong
+                                    })
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .when(self.copy_on_select, |el| el.justify_end())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.copy_on_select = !this.copy_on_select;
+                                        this.save_prefs();
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(14.0))
+                                            .h(px(14.0))
+                                            .rounded(px(999.0))
+                                            .bg(c(0xffffffff)),
+                                    )
+                                    .into_any_element(),
+                            ))
+                            .child(divider())
+                            .child(row(
+                                "终端右键行为",
+                                "弹出菜单，或使用 Xshell/PuTTY 经典模式（有选区复制、无选区粘贴）。",
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id("pref-rc-menu")
+                                            .h(px(26.0))
+                                            .px_2p5()
+                                            .rounded(px(6.0))
+                                            .bg(if self.right_click_mode == RightClickMode::Menu {
+                                                p.accent_soft
+                                            } else {
+                                                p.bg_base
+                                            })
+                                            .border_1()
+                                            .border_color(
+                                                if self.right_click_mode == RightClickMode::Menu {
+                                                    p.accent_border
+                                                } else {
+                                                    p.border_subtle
+                                                },
+                                            )
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.5))
+                                            .text_color(
+                                                if self.right_click_mode == RightClickMode::Menu {
+                                                    p.accent
+                                                } else {
+                                                    p.text_secondary
+                                                },
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.right_click_mode = RightClickMode::Menu;
+                                                this.save_prefs();
+                                                cx.notify();
+                                            }))
+                                            .child("弹出菜单"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("pref-rc-smart")
+                                            .h(px(26.0))
+                                            .px_2p5()
+                                            .rounded(px(6.0))
+                                            .bg(
+                                                if self.right_click_mode
+                                                    == RightClickMode::SmartCopyPaste
+                                                {
+                                                    p.accent_soft
+                                                } else {
+                                                    p.bg_base
+                                                },
+                                            )
+                                            .border_1()
+                                            .border_color(
+                                                if self.right_click_mode
+                                                    == RightClickMode::SmartCopyPaste
+                                                {
+                                                    p.accent_border
+                                                } else {
+                                                    p.border_subtle
+                                                },
+                                            )
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.5))
+                                            .text_color(
+                                                if self.right_click_mode
+                                                    == RightClickMode::SmartCopyPaste
+                                                {
+                                                    p.accent
+                                                } else {
+                                                    p.text_secondary
+                                                },
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.right_click_mode =
+                                                    RightClickMode::SmartCopyPaste;
+                                                this.save_prefs();
+                                                cx.notify();
+                                            }))
+                                            .child("智能复制/粘贴"),
+                                    )
+                                    .into_any_element(),
+                            ))
+                            .into_any_element(),
+                        None,
+                    ))
+                    .child({
+                        let total_items = self.context_menu_items.len();
+                        let mut menu_rows = div().flex().flex_col();
+                        for (idx, item) in self.context_menu_items.iter().enumerate() {
+                            if idx > 0 {
+                                menu_rows = menu_rows.child(divider());
+                            }
+                            let enabled = item.enabled;
+                            let label = item.action.label();
+                            menu_rows = menu_rows.child(
+                                div()
+                                    .px(px(14.0))
+                                    .py(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(if enabled {
+                                                p.text_primary
+                                            } else {
+                                                p.text_muted
+                                            })
+                                            .child(label),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "ctx-ord-up-{idx}"
+                                                    )))
+                                                    .w(px(22.0))
+                                                    .h(px(22.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(p.bg_base)
+                                                    .border_1()
+                                                    .border_color(p.border_subtle)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(11.0))
+                                                    .text_color(if idx > 0 {
+                                                        p.text_secondary
+                                                    } else {
+                                                        p.text_muted
+                                                    })
+                                                    .when(idx > 0, |el| {
+                                                        el.cursor_pointer()
+                                                            .hover(|s| s.bg(p.bg_hover))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if idx > 0
+                                                                        && idx
+                                                                            < this
+                                                                                .context_menu_items
+                                                                                .len()
+                                                                    {
+                                                                        this.context_menu_items
+                                                                            .swap(idx - 1, idx);
+                                                                        this.save_prefs();
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            ))
+                                                    })
+                                                    .child("↑"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "ctx-ord-dn-{idx}"
+                                                    )))
+                                                    .w(px(22.0))
+                                                    .h(px(22.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(p.bg_base)
+                                                    .border_1()
+                                                    .border_color(p.border_subtle)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(11.0))
+                                                    .text_color(if idx + 1 < total_items {
+                                                        p.text_secondary
+                                                    } else {
+                                                        p.text_muted
+                                                    })
+                                                    .when(idx + 1 < total_items, |el| {
+                                                        el.cursor_pointer()
+                                                            .hover(|s| s.bg(p.bg_hover))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if idx + 1
+                                                                        < this
+                                                                            .context_menu_items
+                                                                            .len()
+                                                                    {
+                                                                        this.context_menu_items
+                                                                            .swap(idx, idx + 1);
+                                                                        this.save_prefs();
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            ))
+                                                    })
+                                                    .child("↓"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "ctx-ord-tog-{idx}"
+                                                    )))
+                                                    .w(px(32.0))
+                                                    .h(px(18.0))
+                                                    .p(px(2.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(if enabled {
+                                                        p.accent
+                                                    } else {
+                                                        p.bg_elevated
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if enabled {
+                                                        p.accent
+                                                    } else {
+                                                        p.border_strong
+                                                    })
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .when(enabled, |el| el.justify_end())
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            if let Some(it) = this
+                                                                .context_menu_items
+                                                                .get_mut(idx)
+                                                            {
+                                                                it.enabled = !it.enabled;
+                                                                this.save_prefs();
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .w(px(12.0))
+                                                            .h(px(12.0))
+                                                            .rounded(px(999.0))
+                                                            .bg(c(0xffffffff)),
+                                                    ),
+                                            ),
+                                    ),
+                            );
+                        }
+                        menu_rows = menu_rows.child(divider()).child(
+                            div()
+                                .px(px(14.0))
+                                .py(px(8.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_muted)
+                                        .child("点击 ↑ / ↓ 调整菜单顺序，开关控制显示"),
+                                )
+                                .child(
+                                    div()
+                                        .id("ctx-ord-reset")
+                                        .px_2()
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(p.bg_base)
+                                        .border_1()
+                                        .border_color(p.border_subtle)
+                                        .hover(|s| s.bg(p.bg_hover))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_secondary)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.context_menu_items = default_context_menu_items();
+                                            this.save_prefs();
+                                            this.show_toast("已恢复默认右键菜单".to_string());
+                                            cx.notify();
+                                        }))
+                                        .child("恢复默认"),
+                                ),
+                        );
+                        group(Some("右键菜单自定义与排序"), menu_rows.into_any_element(), None)
+                    })
                     .child(terminal_preview)
                     .into_any_element()
             }
@@ -10289,6 +10642,22 @@ fn file_cells(
                             this.focus_handle.focus(window, cx);
                             if let Some(g) = this.tabs.get_mut(tab_idx) {
                                 g.active_pane_id = pane_id_right.clone();
+                                if this.right_click_mode == RightClickMode::SmartCopyPaste {
+                                    if let Some(t) = g.root.find_mut(&pane_id_right) {
+                                        if let Some(text) = copy_selection_text(t) {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                            t.selection = None;
+                                            this.show_toast("已复制到剪贴板".to_string());
+                                        } else if let Some(text) = cx
+                                            .read_from_clipboard()
+                                            .and_then(|item| item.text())
+                                        {
+                                            paste_clipboard_to_tab(t, &text);
+                                        }
+                                    }
+                                    cx.notify();
+                                    return;
+                                }
                                 let multi = g.root.count() > 1;
                                 let (has_selection, clicked_url) = g
                                     .root
@@ -10350,6 +10719,12 @@ fn file_cells(
                             if let Some(g) = this.tabs.get_mut(tab_idx) {
                                 if let Some(t) = g.root.find_mut(&pane_id_up) {
                                     handle_mouse_up(t, ev);
+                                    if this.copy_on_select {
+                                        if let Some(text) = copy_selection_text(t) {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                            this.show_toast("已自动复制".to_string());
+                                        }
+                                    }
                                     cx.notify();
                                 }
                             }
@@ -11373,18 +11748,9 @@ fn file_cells(
                 multi_pane,
             } => {
                 let t_idx = *tab_idx;
-                let pid_copy = pane_id.clone();
-                let pid_paste = pane_id.clone();
-                let pid_all = pane_id.clone();
-                let pid_clear = pane_id.clone();
-                let pid_split_h = pane_id.clone();
-                let pid_split_v = pane_id.clone();
-                let pid_close = pane_id.clone();
-                let url_opt = clicked_url.clone();
                 let has_sel = *has_selection;
                 let is_multi = *multi_pane;
-
-                div()
+                let mut box_el = div()
                     .w(px(176.0))
                     .p_1()
                     .rounded(px(9.0))
@@ -11394,129 +11760,149 @@ fn file_cells(
                     .shadow_md()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
-                    .when(has_sel, |el| {
-                        el.child(menu_item(
-                            "ctx-term-copy",
-                            "icons/file.svg",
-                            "复制",
-                            false,
-                            Box::new(move |this, window, cx| {
-                                if let Some(t) = this
-                                    .tabs
-                                    .get_mut(t_idx)
-                                    .and_then(|g| g.root.find_mut(&pid_copy))
-                                {
-                                    if let Some(text) = copy_selection_text(t) {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                                        t.selection = None;
-                                        this.show_toast("已复制到剪贴板".to_string());
+                    .gap(px(2.0));
+
+                for item in &self.context_menu_items {
+                    if !item.enabled {
+                        continue;
+                    }
+                    let pid = pane_id.clone();
+                    match item.action {
+                        ContextMenuAction::Copy if has_sel => {
+                            box_el = box_el.child(menu_item(
+                                "ctx-term-copy",
+                                "icons/file.svg",
+                                "复制",
+                                false,
+                                Box::new(move |this, window, cx| {
+                                    if let Some(t) = this
+                                        .tabs
+                                        .get_mut(t_idx)
+                                        .and_then(|g| g.root.find_mut(&pid))
+                                    {
+                                        if let Some(text) = copy_selection_text(t) {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                            t.selection = None;
+                                            this.show_toast("已复制到剪贴板".to_string());
+                                        }
                                     }
-                                }
-                                this.focus_handle.focus(window, cx);
-                            }),
-                        ))
-                    })
-                    .child(menu_item(
-                        "ctx-term-paste",
-                        "icons/terminal.svg",
-                        "粘贴",
-                        false,
-                        Box::new(move |this, window, cx| {
-                            if let Some(text) =
-                                cx.read_from_clipboard().and_then(|item| item.text())
-                            {
-                                if let Some(t) = this
-                                    .tabs
-                                    .get_mut(t_idx)
-                                    .and_then(|g| g.root.find_mut(&pid_paste))
-                                {
-                                    paste_clipboard_to_tab(t, &text);
-                                }
+                                    this.focus_handle.focus(window, cx);
+                                }),
+                            ));
+                        }
+                        ContextMenuAction::Paste => {
+                            box_el = box_el.child(menu_item(
+                                "ctx-term-paste",
+                                "icons/terminal.svg",
+                                "粘贴",
+                                false,
+                                Box::new(move |this, window, cx| {
+                                    if let Some(text) =
+                                        cx.read_from_clipboard().and_then(|item| item.text())
+                                    {
+                                        if let Some(t) = this
+                                            .tabs
+                                            .get_mut(t_idx)
+                                            .and_then(|g| g.root.find_mut(&pid))
+                                        {
+                                            paste_clipboard_to_tab(t, &text);
+                                        }
+                                    }
+                                    this.focus_handle.focus(window, cx);
+                                }),
+                            ));
+                        }
+                        ContextMenuAction::OpenUrl => {
+                            if let Some(url_to_open) = clicked_url.clone() {
+                                box_el = box_el.child(menu_item(
+                                    "ctx-term-open-url",
+                                    "icons/info.svg",
+                                    "打开链接",
+                                    false,
+                                    Box::new(move |this, window, cx| {
+                                        open_url_in_browser(&url_to_open);
+                                        this.focus_handle.focus(window, cx);
+                                    }),
+                                ));
                             }
-                            this.focus_handle.focus(window, cx);
-                        }),
-                    ))
-                    .when_some(url_opt, |el, url_to_open| {
-                        el.child(menu_item(
-                            "ctx-term-open-url",
-                            "icons/info.svg",
-                            "打开链接",
-                            false,
-                            Box::new(move |this, window, cx| {
-                                open_url_in_browser(&url_to_open);
-                                this.focus_handle.focus(window, cx);
-                            }),
-                        ))
-                    })
-                    .child(div().h(px(1.0)).my(px(2.0)).bg(p.border_subtle))
-                    .child(menu_item(
-                        "ctx-term-select-all",
-                        "icons/search.svg",
-                        "全选当前屏",
-                        false,
-                        Box::new(move |this, window, cx| {
-                            if let Some(t) = this
-                                .tabs
-                                .get_mut(t_idx)
-                                .and_then(|g| g.root.find_mut(&pid_all))
-                            {
-                                select_all_visible(t);
-                            }
-                            this.focus_handle.focus(window, cx);
-                        }),
-                    ))
-                    .child(menu_item(
-                        "ctx-term-clear",
-                        "icons/refresh-cw.svg",
-                        "清空屏幕",
-                        false,
-                        Box::new(move |this, window, cx| {
-                            if let Some(t) = this
-                                .tabs
-                                .get_mut(t_idx)
-                                .and_then(|g| g.root.find_mut(&pid_clear))
-                            {
-                                t.selection = None;
-                                t.write_bytes(vec![0x0c]);
-                            }
-                            this.focus_handle.focus(window, cx);
-                        }),
-                    ))
-                    .child(div().h(px(1.0)).my(px(2.0)).bg(p.border_subtle))
-                    .child(menu_item(
-                        "ctx-term-split-h",
-                        "icons/columns-2.svg",
-                        "向右分屏",
-                        false,
-                        Box::new(move |this, window, cx| {
-                            this.split_pane_clone(t_idx, &pid_split_h, SplitDir::Horizontal);
-                            this.focus_handle.focus(window, cx);
-                        }),
-                    ))
-                    .child(menu_item(
-                        "ctx-term-split-v",
-                        "icons/panel-left.svg",
-                        "向下分屏",
-                        false,
-                        Box::new(move |this, window, cx| {
-                            this.split_pane_clone(t_idx, &pid_split_v, SplitDir::Vertical);
-                            this.focus_handle.focus(window, cx);
-                        }),
-                    ))
-                    .when(is_multi, |el| {
-                        el.child(div().h(px(1.0)).my(px(2.0)).bg(p.border_subtle))
-                            .child(menu_item(
+                        }
+                        ContextMenuAction::SelectAll => {
+                            box_el = box_el.child(menu_item(
+                                "ctx-term-select-all",
+                                "icons/search.svg",
+                                "全选当前屏",
+                                false,
+                                Box::new(move |this, window, cx| {
+                                    if let Some(t) = this
+                                        .tabs
+                                        .get_mut(t_idx)
+                                        .and_then(|g| g.root.find_mut(&pid))
+                                    {
+                                        select_all_visible(t);
+                                    }
+                                    this.focus_handle.focus(window, cx);
+                                }),
+                            ));
+                        }
+                        ContextMenuAction::ClearScreen => {
+                            box_el = box_el.child(menu_item(
+                                "ctx-term-clear",
+                                "icons/refresh-cw.svg",
+                                "清空屏幕",
+                                false,
+                                Box::new(move |this, window, cx| {
+                                    if let Some(t) = this
+                                        .tabs
+                                        .get_mut(t_idx)
+                                        .and_then(|g| g.root.find_mut(&pid))
+                                    {
+                                        t.selection = None;
+                                        t.write_bytes(vec![0x0c]);
+                                    }
+                                    this.focus_handle.focus(window, cx);
+                                }),
+                            ));
+                        }
+                        ContextMenuAction::SplitRight => {
+                            box_el = box_el.child(menu_item(
+                                "ctx-term-split-h",
+                                "icons/columns-2.svg",
+                                "向右分屏",
+                                false,
+                                Box::new(move |this, window, cx| {
+                                    this.split_pane_clone(t_idx, &pid, SplitDir::Horizontal);
+                                    this.focus_handle.focus(window, cx);
+                                }),
+                            ));
+                        }
+                        ContextMenuAction::SplitDown => {
+                            box_el = box_el.child(menu_item(
+                                "ctx-term-split-v",
+                                "icons/panel-left.svg",
+                                "向下分屏",
+                                false,
+                                Box::new(move |this, window, cx| {
+                                    this.split_pane_clone(t_idx, &pid, SplitDir::Vertical);
+                                    this.focus_handle.focus(window, cx);
+                                }),
+                            ));
+                        }
+                        ContextMenuAction::ClosePane if is_multi => {
+                            box_el = box_el.child(menu_item(
                                 "ctx-term-close-pane",
                                 "icons/x.svg",
                                 "关闭当前窗格",
                                 true,
                                 Box::new(move |this, window, cx| {
-                                    this.close_pane_by_id(t_idx, &pid_close);
+                                    this.close_pane_by_id(t_idx, &pid);
                                     this.focus_handle.focus(window, cx);
                                 }),
-                            ))
-                    })
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                box_el
             }
         };
 

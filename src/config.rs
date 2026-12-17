@@ -251,6 +251,77 @@ impl Default for DrawerPosition {
     }
 }
 
+/// Right-click behavior in the terminal canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RightClickMode {
+    /// Open customizable context menu (default).
+    Menu,
+    /// Xshell / PuTTY style: copy when text is selected, otherwise paste immediately.
+    SmartCopyPaste,
+}
+
+impl Default for RightClickMode {
+    fn default() -> Self {
+        Self::Menu
+    }
+}
+
+/// Customizable terminal right-click context menu action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextMenuAction {
+    Copy,
+    Paste,
+    OpenUrl,
+    SelectAll,
+    ClearScreen,
+    SplitRight,
+    SplitDown,
+    ClosePane,
+}
+
+impl ContextMenuAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Copy => "复制",
+            Self::Paste => "粘贴",
+            Self::OpenUrl => "打开链接",
+            Self::SelectAll => "全选当前屏",
+            Self::ClearScreen => "清空屏幕",
+            Self::SplitRight => "向右分屏",
+            Self::SplitDown => "向下分屏",
+            Self::ClosePane => "关闭当前窗格",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextMenuItemPref {
+    pub action: ContextMenuAction,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+pub fn default_context_menu_items() -> Vec<ContextMenuItemPref> {
+    [
+        ContextMenuAction::Copy,
+        ContextMenuAction::Paste,
+        ContextMenuAction::OpenUrl,
+        ContextMenuAction::SelectAll,
+        ContextMenuAction::ClearScreen,
+        ContextMenuAction::SplitRight,
+        ContextMenuAction::SplitDown,
+        ContextMenuAction::ClosePane,
+    ]
+    .into_iter()
+    .map(|action| ContextMenuItemPref {
+        action,
+        enabled: true,
+    })
+    .collect()
+}
+
 /// App preferences (theme, font, drawer, …). Stored next to the session
 /// config as `preferences.json`; a missing file or missing fields fall
 /// back to the defaults below, so old installs keep working.
@@ -281,6 +352,15 @@ pub struct Preferences {
     /// Reject SSH connections if a previously trusted host key changes (MITM protection).
     #[serde(default = "default_true")]
     pub strict_host_key: bool,
+    /// Copy selected terminal text to clipboard automatically on mouse release (Xshell / iTerm2 style).
+    #[serde(default)]
+    pub copy_on_select: bool,
+    /// Right-click behavior inside the terminal canvas.
+    #[serde(default)]
+    pub right_click_mode: RightClickMode,
+    /// Ordered, toggleable terminal right-click context menu items.
+    #[serde(default = "default_context_menu_items")]
+    pub context_menu_items: Vec<ContextMenuItemPref>,
 }
 
 fn default_font_family() -> String {
@@ -317,6 +397,9 @@ impl Default for Preferences {
             highlight_rules: default_highlight_rules(),
             session_logging: false,
             strict_host_key: true,
+            copy_on_select: false,
+            right_click_mode: RightClickMode::Menu,
+            context_menu_items: default_context_menu_items(),
         }
     }
 }
