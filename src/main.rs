@@ -7600,6 +7600,13 @@ fn file_cells(
                         .text_color(p.text_secondary)
                         .whitespace_nowrap()
                         .child(drop_dir),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(p.text_muted)
+                        .whitespace_nowrap()
+                        .child("· 移出取消"),
                 );
             Some(match cursor_local {
                 Some(pt) => {
@@ -7660,6 +7667,11 @@ fn file_cells(
             .on_drag_move(cx.listener(
                 |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
                     if !event.bounds.contains(&event.event.position) {
+                        if this.drop_hover == Some(DropTarget::Sftp) {
+                            this.drop_hover = None;
+                            this.drop_cursor_pos = None;
+                            cx.notify();
+                        }
                         return;
                     }
                     let local = point(
@@ -7684,6 +7696,11 @@ fn file_cells(
             .on_drag_move(cx.listener(
                 |this, event: &DragMoveEvent<DragLocalFile>, _, cx| {
                     if !event.bounds.contains(&event.event.position) {
+                        if this.drop_hover == Some(DropTarget::Sftp) {
+                            this.drop_hover = None;
+                            this.drop_cursor_pos = None;
+                            cx.notify();
+                        }
                         return;
                     }
                     let local = point(
@@ -7759,6 +7776,11 @@ fn file_cells(
             .on_drag_move(cx.listener(
                 |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
                     if !event.bounds.contains(&event.event.position) {
+                        if this.drop_hover == Some(DropTarget::Sftp) {
+                            this.drop_hover = None;
+                            this.drop_cursor_pos = None;
+                            cx.notify();
+                        }
                         return;
                     }
                     let local = point(
@@ -7783,6 +7805,11 @@ fn file_cells(
             .on_drag_move(cx.listener(
                 |this, event: &DragMoveEvent<DragLocalFile>, _, cx| {
                     if !event.bounds.contains(&event.event.position) {
+                        if this.drop_hover == Some(DropTarget::Sftp) {
+                            this.drop_hover = None;
+                            this.drop_cursor_pos = None;
+                            cx.notify();
+                        }
                         return;
                     }
                     let local = point(
@@ -10517,6 +10544,7 @@ fn file_cells(
             .w(px(172.0))
             .flex_shrink_0()
             .bg(p.bg_sidebar)
+            .rounded_bl(px(11.0))
             .border_r_1()
             .border_color(p.border_subtle)
             .pt(px(12.0))
@@ -10559,6 +10587,8 @@ fn file_cells(
             .flex_shrink_0()
             .px(px(18.0))
             .bg(content_bg)
+            .rounded_tl(px(11.0))
+            .rounded_tr(px(11.0))
             .border_b_1()
             .border_color(p.border_subtle)
             .flex()
@@ -10607,6 +10637,7 @@ fn file_cells(
             .min_w_0()
             .min_h_0()
             .bg(content_bg)
+            .rounded_br(px(11.0))
             .overflow_y_scroll()
             .px(px(28.0))
             .pt(px(20.0))
@@ -10968,14 +10999,20 @@ fn file_cells(
                             cx.stop_propagation();
                             return;
                         }
+                        let target = DropTarget::Terminal(pane_id_hover.clone());
                         if !event.bounds.contains(&event.event.position) {
+                            if this.drop_hover == Some(target) {
+                                this.drop_hover = None;
+                                this.drop_cursor_pos = None;
+                                cx.notify();
+                            }
                             return;
                         }
                         let local = point(
                             event.event.position.x - event.bounds.origin.x,
                             event.event.position.y - event.bounds.origin.y,
                         );
-                        this.drop_hover = Some(DropTarget::Terminal(pane_id_hover.clone()));
+                        this.drop_hover = Some(target);
                         this.drop_cursor_pos = Some(local);
                         cx.notify();
                         cx.stop_propagation();
@@ -11003,15 +11040,20 @@ fn file_cells(
                                 cx.stop_propagation();
                                 return;
                             }
+                            let target = DropTarget::Terminal(pane_id_hover_local.clone());
                             if !event.bounds.contains(&event.event.position) {
+                                if this.drop_hover == Some(target) {
+                                    this.drop_hover = None;
+                                    this.drop_cursor_pos = None;
+                                    cx.notify();
+                                }
                                 return;
                             }
                             let local = point(
                                 event.event.position.x - event.bounds.origin.x,
                                 event.event.position.y - event.bounds.origin.y,
                             );
-                            this.drop_hover =
-                                Some(DropTarget::Terminal(pane_id_hover_local.clone()));
+                            this.drop_hover = Some(target);
                             this.drop_cursor_pos = Some(local);
                             cx.notify();
                             cx.stop_propagation();
