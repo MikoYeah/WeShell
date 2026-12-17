@@ -22,8 +22,7 @@ use config::{
     HighlightRule, Preferences, SessionKind, SessionProfile, UserSnippet,
 };
 use gpui::{
-    div, point, prelude::*, px, rgba, size, svg, AnimationExt, App,
-    Bounds, Context,
+    div, point, prelude::*, px, rgba, size, svg, AnimationExt, App, Bounds, ClipboardItem, Context,
     DragMoveEvent, Entity, EntityInputHandler, ExternalPaths, FileDropEvent, FocusHandle,
     FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, Render, ScrollEvent, ScrollHandle,
@@ -41,8 +40,10 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use terminal_view::{
-    handle_mouse_down, handle_mouse_move, handle_mouse_up, handle_scroll_wheel,
-    handle_terminal_key, ConnState, ImeRegistrarElement, TerminalCanvasElement, TerminalTab,
+    copy_selection_text, handle_mouse_down, handle_mouse_move, handle_mouse_up,
+    handle_scroll_wheel, handle_terminal_key, open_url_in_browser, paste_clipboard_to_tab,
+    select_all_visible, url_at_position, ConnState, ImeRegistrarElement, TerminalCanvasElement,
+    TerminalTab,
 };
 use theme::{all_themes, theme_for, AppTheme, CursorStyle, IpDisplayMode, ThemeId};
 use update::{UpdateInfo, CURRENT_VERSION};
@@ -696,6 +697,13 @@ enum ContextTarget {
     Group(String),
     Tab(String),
     SidebarBlank,
+    TerminalPane {
+        tab_idx: usize,
+        pane_id: String,
+        has_selection: bool,
+        clicked_url: Option<String>,
+        multi_pane: bool,
+    },
 }
 
 struct ContextMenuState {
@@ -2880,6 +2888,21 @@ impl WeShellApp {
         if self.monitor.open {
             self.monitor.stats = None;
             self.trigger_monitor_fetch();
+        }
+    }
+
+    fn split_pane_clone(&mut self, tab_idx: usize, pane_id: &str, dir: SplitDir) {
+        let Some(group) = self.tabs.get_mut(tab_idx) else {
+            return;
+        };
+        let Some(profile) = group.root.find(pane_id).map(|t| t.profile.clone()) else {
+            return;
+        };
+        let new_pane_id = Uuid::new_v4().to_string();
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let new_pane = TerminalTab::spawn(new_pane_id.clone(), profile, notify);
+        if group.root.split_leaf(pane_id, dir, new_pane, false).is_none() {
+            group.active_pane_id = new_pane_id;
         }
     }
 
@@ -10108,6 +10131,7 @@ fn file_cells(
                 let pane_id_tab_move = pane_id.clone();
                 let pane_id_tab_drop = pane_id.clone();
                 let pane_id_drag = pane_id.clone();
+                let pane_id_right = pane_id.clone();
                 let pane_title_drag = pane_title.clone();
 
                 // IME: the canvas registers the app's input handler
@@ -10207,6 +10231,43 @@ fn file_cells(
                                         handle_mouse_down(t, ev);
                                     }
                                 }
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            if this.any_overlay_open() {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            this.active_input = None;
+                            this.focus_handle.focus(window, cx);
+                            if let Some(g) = this.tabs.get_mut(tab_idx) {
+                                g.active_pane_id = pane_id_right.clone();
+                                let multi = g.root.count() > 1;
+                                let (has_selection, clicked_url) = g
+                                    .root
+                                    .find(&pane_id_right)
+                                    .map(|t| {
+                                        (
+                                            copy_selection_text(t).is_some(),
+                                            url_at_position(t, ev.position),
+                                        )
+                                    })
+                                    .unwrap_or((false, None));
+                                this.context_menu = Some(ContextMenuState {
+                                    target: ContextTarget::TerminalPane {
+                                        tab_idx,
+                                        pane_id: pane_id_right.clone(),
+                                        has_selection,
+                                        clicked_url,
+                                        multi_pane: multi,
+                                    },
+                                    x: ev.position.x,
+                                    y: ev.position.y,
+                                });
                                 cx.notify();
                             }
                         }),
@@ -11148,6 +11209,159 @@ fn file_cells(
                                 }
                             }),
                         ))
+                    })
+            }
+            ContextTarget::TerminalPane {
+                tab_idx,
+                pane_id,
+                has_selection,
+                clicked_url,
+                multi_pane,
+            } => {
+                let t_idx = *tab_idx;
+                let pid_copy = pane_id.clone();
+                let pid_paste = pane_id.clone();
+                let pid_all = pane_id.clone();
+                let pid_clear = pane_id.clone();
+                let pid_split_h = pane_id.clone();
+                let pid_split_v = pane_id.clone();
+                let pid_close = pane_id.clone();
+                let url_opt = clicked_url.clone();
+                let has_sel = *has_selection;
+                let is_multi = *multi_pane;
+
+                div()
+                    .w(px(176.0))
+                    .p_1()
+                    .rounded(px(9.0))
+                    .bg(p.bg_surface)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow_md()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .when(has_sel, |el| {
+                        el.child(menu_item(
+                            "ctx-term-copy",
+                            "icons/file.svg",
+                            "复制",
+                            false,
+                            Box::new(move |this, window, cx| {
+                                if let Some(t) = this
+                                    .tabs
+                                    .get_mut(t_idx)
+                                    .and_then(|g| g.root.find_mut(&pid_copy))
+                                {
+                                    if let Some(text) = copy_selection_text(t) {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                        t.selection = None;
+                                        this.show_toast("已复制到剪贴板".to_string());
+                                    }
+                                }
+                                this.focus_handle.focus(window, cx);
+                            }),
+                        ))
+                    })
+                    .child(menu_item(
+                        "ctx-term-paste",
+                        "icons/terminal.svg",
+                        "粘贴",
+                        false,
+                        Box::new(move |this, window, cx| {
+                            if let Some(text) =
+                                cx.read_from_clipboard().and_then(|item| item.text())
+                            {
+                                if let Some(t) = this
+                                    .tabs
+                                    .get_mut(t_idx)
+                                    .and_then(|g| g.root.find_mut(&pid_paste))
+                                {
+                                    paste_clipboard_to_tab(t, &text);
+                                }
+                            }
+                            this.focus_handle.focus(window, cx);
+                        }),
+                    ))
+                    .when_some(url_opt, |el, url_to_open| {
+                        el.child(menu_item(
+                            "ctx-term-open-url",
+                            "icons/info.svg",
+                            "打开链接",
+                            false,
+                            Box::new(move |this, window, cx| {
+                                open_url_in_browser(&url_to_open);
+                                this.focus_handle.focus(window, cx);
+                            }),
+                        ))
+                    })
+                    .child(div().h(px(1.0)).my(px(2.0)).bg(p.border_subtle))
+                    .child(menu_item(
+                        "ctx-term-select-all",
+                        "icons/search.svg",
+                        "全选当前屏",
+                        false,
+                        Box::new(move |this, window, cx| {
+                            if let Some(t) = this
+                                .tabs
+                                .get_mut(t_idx)
+                                .and_then(|g| g.root.find_mut(&pid_all))
+                            {
+                                select_all_visible(t);
+                            }
+                            this.focus_handle.focus(window, cx);
+                        }),
+                    ))
+                    .child(menu_item(
+                        "ctx-term-clear",
+                        "icons/refresh-cw.svg",
+                        "清空屏幕",
+                        false,
+                        Box::new(move |this, window, cx| {
+                            if let Some(t) = this
+                                .tabs
+                                .get_mut(t_idx)
+                                .and_then(|g| g.root.find_mut(&pid_clear))
+                            {
+                                t.selection = None;
+                                t.write_bytes(vec![0x0c]);
+                            }
+                            this.focus_handle.focus(window, cx);
+                        }),
+                    ))
+                    .child(div().h(px(1.0)).my(px(2.0)).bg(p.border_subtle))
+                    .child(menu_item(
+                        "ctx-term-split-h",
+                        "icons/columns-2.svg",
+                        "向右分屏",
+                        false,
+                        Box::new(move |this, window, cx| {
+                            this.split_pane_clone(t_idx, &pid_split_h, SplitDir::Horizontal);
+                            this.focus_handle.focus(window, cx);
+                        }),
+                    ))
+                    .child(menu_item(
+                        "ctx-term-split-v",
+                        "icons/panel-left.svg",
+                        "向下分屏",
+                        false,
+                        Box::new(move |this, window, cx| {
+                            this.split_pane_clone(t_idx, &pid_split_v, SplitDir::Vertical);
+                            this.focus_handle.focus(window, cx);
+                        }),
+                    ))
+                    .when(is_multi, |el| {
+                        el.child(div().h(px(1.0)).my(px(2.0)).bg(p.border_subtle))
+                            .child(menu_item(
+                                "ctx-term-close-pane",
+                                "icons/x.svg",
+                                "关闭当前窗格",
+                                true,
+                                Box::new(move |this, window, cx| {
+                                    this.close_pane_by_id(t_idx, &pid_close);
+                                    this.focus_handle.focus(window, cx);
+                                }),
+                            ))
                     })
             }
         };

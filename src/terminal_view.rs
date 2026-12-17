@@ -942,13 +942,8 @@ pub fn handle_terminal_key(
     if mods.platform {
         match ks.key.as_str() {
             "c" => {
-                if let Some((a, b)) = tab.selection {
-                    if let Ok(eng) = tab.engine.lock() {
-                        let text = eng.extract_text_range(a.0, a.1, b.0, b.1);
-                        if !text.is_empty() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        }
-                    }
+                if let Some(text) = copy_selection_text(tab) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
                     return true;
                 }
                 return false;
@@ -956,19 +951,7 @@ pub fn handle_terminal_key(
             "v" => {
                 if let Some(item) = cx.read_from_clipboard() {
                     if let Some(text) = item.text() {
-                        let bracketed = tab
-                            .engine
-                            .lock()
-                            .map(|e| e.snapshot(ThemeId::MacOsLight).bracketed_paste)
-                            .unwrap_or(false);
-                        if bracketed {
-                            let mut payload = b"\x1b[200~".to_vec();
-                            payload.extend_from_slice(text.as_bytes());
-                            payload.extend_from_slice(b"\x1b[201~");
-                            tab.write_bytes(payload);
-                        } else {
-                            tab.write_str(&text);
-                        }
+                        paste_clipboard_to_tab(tab, &text);
                     }
                 }
                 return true;
@@ -1139,10 +1122,246 @@ pub fn pixel_to_cell(
     Some((row, col))
 }
 
+pub fn copy_selection_text(tab: &TerminalTab) -> Option<String> {
+    let (a, b) = tab.selection?;
+    let eng = tab.engine.lock().ok()?;
+    let text = eng.extract_text_range(a.0, a.1, b.0, b.1);
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+pub fn paste_clipboard_to_tab(tab: &mut TerminalTab, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let bracketed = tab
+        .engine
+        .lock()
+        .map(|e| e.snapshot(ThemeId::MacOsLight).bracketed_paste)
+        .unwrap_or(false);
+    if bracketed {
+        let mut payload = b"\x1b[200~".to_vec();
+        payload.extend_from_slice(text.as_bytes());
+        payload.extend_from_slice(b"\x1b[201~");
+        tab.write_bytes(payload);
+    } else {
+        tab.write_str(text);
+    }
+}
+
+pub fn select_all_visible(tab: &mut TerminalTab) {
+    let Ok(eng) = tab.engine.lock() else { return };
+    let snap = eng.snapshot(ThemeId::MacOsLight);
+    let mut first_row: Option<usize> = None;
+    let mut last_row: Option<(usize, usize)> = None;
+    for (r, line) in snap.lines.iter().enumerate() {
+        if let Some(end_col) = row_content_end_col(&line.runs) {
+            if first_row.is_none() {
+                first_row = Some(r);
+            }
+            last_row = Some((r, end_col));
+        }
+    }
+    if let (Some(r0), Some((r1, c1))) = (first_row, last_row) {
+        tab.selection = Some(((r0, 0), (r1, c1)));
+        tab.selecting = false;
+    }
+}
+
+pub fn open_url_in_browser(url: &str) {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+fn row_plain_chars(runs: &[crate::terminal::RenderRun]) -> Vec<(usize, usize, char)> {
+    let mut out = Vec::new();
+    for run in runs {
+        let single_wide = run.cell_count == 2 && run.text.chars().count() == 1;
+        let mut col = run.start_col;
+        for ch in run.text.chars() {
+            let w: usize = if single_wide { 2 } else { 1 };
+            out.push((col, w, ch));
+            col += w;
+        }
+    }
+    out
+}
+
+fn is_word_char(ch: char) -> bool {
+    !ch.is_whitespace()
+        && !matches!(
+            ch,
+            '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | '`' | ',' | ';' | '|'
+        )
+}
+
+/// Find word/token column range `(start_col, end_col)` containing `target_col`
+/// (supports file paths, IPs, URLs, and identifiers, like iTerm2 / Terminal.app).
+fn word_bounds_at_col(runs: &[crate::terminal::RenderRun], target_col: usize) -> Option<(usize, usize)> {
+    let cells = row_plain_chars(runs);
+    let idx = cells
+        .iter()
+        .position(|&(c, w, _)| target_col >= c && target_col < c + w)?;
+    if !is_word_char(cells[idx].2) {
+        return None;
+    }
+    let mut start = idx;
+    while start > 0 && is_word_char(cells[start - 1].2) {
+        // Stop if there is a gap of missing cells
+        let (prev_c, prev_w, _) = cells[start - 1];
+        if prev_c + prev_w != cells[start].0 {
+            break;
+        }
+        start -= 1;
+    }
+    let mut end = idx;
+    while end + 1 < cells.len() && is_word_char(cells[end + 1].2) {
+        let (cur_c, cur_w, _) = cells[end];
+        if cur_c + cur_w != cells[end + 1].0 {
+            break;
+        }
+        end += 1;
+    }
+    let start_col = cells[start].0;
+    let end_col = cells[end].0 + cells[end].1.saturating_sub(1);
+    Some((start_col, end_col))
+}
+
+/// Extract an `http://` or `https://` URL covering `target_col` on a row.
+fn url_at_col(runs: &[crate::terminal::RenderRun], target_col: usize) -> Option<String> {
+    let cells = row_plain_chars(runs);
+    if cells.is_empty() {
+        return None;
+    }
+    // Build contiguous text & map char index -> column range
+    let mut text = String::new();
+    let mut col_map: Vec<(usize, usize)> = Vec::new();
+    let mut prev_end: Option<usize> = None;
+    for &(c, w, ch) in &cells {
+        if let Some(pe) = prev_end {
+            for gap_c in pe..c {
+                text.push(' ');
+                col_map.push((gap_c, gap_c));
+            }
+        }
+        text.push(ch);
+        col_map.push((c, c + w.saturating_sub(1)));
+        prev_end = Some(c + w);
+    }
+
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let rest: String = chars[i..].iter().collect();
+        if rest.starts_with("https://") || rest.starts_with("http://") {
+            let mut j = i;
+            while j < chars.len()
+                && !chars[j].is_whitespace()
+                && !matches!(chars[j], '"' | '\'' | '<' | '>' | '`')
+            {
+                j += 1;
+            }
+            // Strip trailing punctuation like `.`, `,`, `)`, `]`, `;`
+            while j > i
+                && matches!(chars[j - 1], '.' | ',' | ')' | ']' | '}' | ';' | ':' | '!' | '?')
+            {
+                j -= 1;
+            }
+            let start_c = col_map[i].0;
+            let end_c = col_map[j - 1].1;
+            if target_col >= start_c && target_col <= end_c {
+                let url: String = chars[i..j].iter().collect();
+                if url.len() > 8 {
+                    return Some(url);
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+pub fn url_at_position(tab: &TerminalTab, pos: gpui::Point<Pixels>) -> Option<String> {
+    let (row, col) = pixel_to_cell(tab, pos)?;
+    let eng = tab.engine.lock().ok()?;
+    let snap = eng.snapshot(ThemeId::MacOsLight);
+    let line = snap.lines.get(row)?;
+    url_at_col(&line.runs, col)
+}
+
 pub fn handle_mouse_down(tab: &mut TerminalTab, event: &MouseDownEvent) {
     if event.button == MouseButton::Left {
-        if let Some(cell) = pixel_to_cell(tab, event.position) {
-            tab.selection = Some((cell, cell));
+        // Cmd+Click (macOS) / Ctrl+Click (Win/Linux) on a URL opens it in browser.
+        let open_mod = if cfg!(target_os = "macos") {
+            event.modifiers.platform
+        } else {
+            event.modifiers.control
+        };
+        if open_mod {
+            if let Some(url) = url_at_position(tab, event.position) {
+                open_url_in_browser(&url);
+                tab.selecting = false;
+                return;
+            }
+        }
+        if let Some((row, col)) = pixel_to_cell(tab, event.position) {
+            if event.click_count >= 3 {
+                // Triple-click: select entire non-empty line.
+                if let Ok(eng) = tab.engine.lock() {
+                    let snap = eng.snapshot(ThemeId::MacOsLight);
+                    if let Some(end_col) = snap
+                        .lines
+                        .get(row)
+                        .and_then(|l| row_content_end_col(&l.runs))
+                    {
+                        tab.selection = Some(((row, 0), (row, end_col)));
+                        tab.selecting = false;
+                        return;
+                    }
+                }
+                tab.selection = None;
+                tab.selecting = false;
+                return;
+            }
+            if event.click_count == 2 {
+                // Double-click: select word/token under cursor.
+                if let Ok(eng) = tab.engine.lock() {
+                    let snap = eng.snapshot(ThemeId::MacOsLight);
+                    if let Some((c0, c1)) = snap
+                        .lines
+                        .get(row)
+                        .and_then(|l| word_bounds_at_col(&l.runs, col))
+                    {
+                        tab.selection = Some(((row, c0), (row, c1)));
+                        tab.selecting = false;
+                        return;
+                    }
+                }
+                tab.selection = None;
+                tab.selecting = false;
+                return;
+            }
+            tab.selection = Some(((row, col), (row, col)));
             tab.selecting = true;
         }
     }
@@ -1292,5 +1511,28 @@ mod tests {
         assert_eq!(row_content_end_col(&[mk(0, "     ", 5)]), None);
         assert_eq!(row_content_end_col(&[mk(0, "ls -la   ", 9)]), Some(5));
         assert_eq!(row_content_end_col(&[mk(0, "中", 2)]), Some(1));
+    }
+
+    #[test]
+    fn word_and_url_detection_on_terminal_row() {
+        use crate::terminal::{RenderRun, RgbaColor};
+        let black = RgbaColor { r: 0, g: 0, b: 0, a: 255 };
+        let run = RenderRun {
+            start_col: 0,
+            text: "visit https://github.com/MikoYeah/WeShell, or /etc/nginx.conf".to_string(),
+            cell_count: 61,
+            fg: black,
+            bg: black,
+            bold: false,
+            italic: false,
+            underline: false,
+        };
+        assert_eq!(word_bounds_at_col(&[run.clone()], 1), Some((0, 4)));
+        assert_eq!(word_bounds_at_col(&[run.clone()], 50), Some((46, 60)));
+        assert_eq!(
+            url_at_col(&[run.clone()], 12).as_deref(),
+            Some("https://github.com/MikoYeah/WeShell")
+        );
+        assert_eq!(url_at_col(&[run], 1), None);
     }
 }
