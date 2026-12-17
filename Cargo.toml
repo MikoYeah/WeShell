@@ -2,7 +2,7 @@
 name = "weshell"
 version = "0.1.0"
 edition = "2024"
-authors = ["MikoYeah <zhizhi8899678@gmail.com>"]
+authors = ["MikoYeah <MikoYeah@users.noreply.github.com>"]
 license = "MIT"
 repository = "https://github.com/MikoYeah/WeShell"
 description = "WeShell — High-performance GPU-accelerated SSH, SFTP & Terminal client built with Rust + GPUI"

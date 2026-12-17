@@ -176,7 +176,7 @@ jobs:
           Section: net
           Priority: optional
           Architecture: amd64
-          Maintainer: MikoYeah <zhizhi8899678@gmail.com>
+          Maintainer: MikoYeah <MikoYeah@users.noreply.github.com>
           Description: High-performance GPU-accelerated SSH & Terminal client built with Rust + GPUI
           EOF
           chmod 0755 deb-root/DEBIAN deb-root/usr/bin/weshell
