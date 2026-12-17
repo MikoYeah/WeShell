@@ -268,10 +268,22 @@ enum PaneNode {
     Leaf(TerminalTab),
     Split {
         dir: SplitDir,
+        /// Fraction `[0.15, 0.85]` allocated to `first`; `second` takes the rest.
+        ratio: f32,
         first: Box<PaneNode>,
         second: Box<PaneNode>,
     },
     Empty,
+}
+
+#[derive(Clone)]
+struct SplitResizeState {
+    tab_idx: usize,
+    path: Vec<bool>,
+    dir: SplitDir,
+    start_pos: f32,
+    start_ratio: f32,
+    extent_px: f32,
 }
 
 impl PaneNode {
@@ -448,6 +460,7 @@ impl PaneNode {
                 };
                 *self = PaneNode::Split {
                     dir,
+                    ratio: 0.5,
                     first,
                     second,
                 };
@@ -533,13 +546,19 @@ impl PaneNode {
                 }
             }
             PaneNode::Empty => (None, None),
-            PaneNode::Split { dir, first, second } => {
+            PaneNode::Split {
+                dir,
+                ratio,
+                first,
+                second,
+            } => {
                 let (f_rem, f_taken) = first.take_leaf(target_id);
                 if f_taken.is_some() {
                     return match f_rem {
                         Some(f) => (
                             Some(PaneNode::Split {
                                 dir,
+                                ratio,
                                 first: Box::new(f),
                                 second,
                             }),
@@ -555,6 +574,7 @@ impl PaneNode {
                         Some(s) => (
                             Some(PaneNode::Split {
                                 dir,
+                                ratio,
                                 first: first_box,
                                 second: Box::new(s),
                             }),
@@ -566,6 +586,7 @@ impl PaneNode {
                 (
                     Some(PaneNode::Split {
                         dir,
+                        ratio,
                         first: first_box,
                         second: s_rem.map(Box::new).unwrap(),
                     }),
@@ -588,13 +609,19 @@ impl PaneNode {
                 }
             }
             PaneNode::Empty => None,
-            PaneNode::Split { dir, first, second } => {
+            PaneNode::Split {
+                dir,
+                ratio,
+                first,
+                second,
+            } => {
                 match (
                     first.remove_profiles(deleted_ids),
                     second.remove_profiles(deleted_ids),
                 ) {
                     (Some(f), Some(s)) => Some(PaneNode::Split {
                         dir,
+                        ratio,
                         first: Box::new(f),
                         second: Box::new(s),
                     }),
@@ -602,6 +629,24 @@ impl PaneNode {
                     (None, None) => None,
                 }
             }
+        }
+    }
+
+    /// Update the split ratio at `path` (sequence of `false` = first, `true` = second).
+    fn set_split_ratio(&mut self, path: &[bool], new_ratio: f32) -> bool {
+        match (self, path.split_first()) {
+            (PaneNode::Split { ratio, .. }, None) => {
+                *ratio = new_ratio.clamp(0.15, 0.85);
+                true
+            }
+            (PaneNode::Split { first, second, .. }, Some((go_second, rest))) => {
+                if *go_second {
+                    second.set_split_ratio(rest, new_ratio)
+                } else {
+                    first.set_split_ratio(rest, new_ratio)
+                }
+            }
+            _ => false,
         }
     }
 
@@ -617,13 +662,19 @@ impl PaneNode {
                 }
             }
             PaneNode::Empty => (None, false),
-            PaneNode::Split { dir, first, second } => {
+            PaneNode::Split {
+                dir,
+                ratio,
+                first,
+                second,
+            } => {
                 let (f_rem, f_removed) = first.remove_leaf(target_id);
                 if f_removed {
                     return match f_rem {
                         Some(f) => (
                             Some(PaneNode::Split {
                                 dir,
+                                ratio,
                                 first: Box::new(f),
                                 second,
                             }),
@@ -639,6 +690,7 @@ impl PaneNode {
                         Some(s) => (
                             Some(PaneNode::Split {
                                 dir,
+                                ratio,
                                 first: first_box,
                                 second: Box::new(s),
                             }),
@@ -650,6 +702,7 @@ impl PaneNode {
                 (
                     Some(PaneNode::Split {
                         dir,
+                        ratio,
                         first: first_box,
                         second: s_rem.map(Box::new).unwrap(),
                     }),
@@ -1361,6 +1414,9 @@ struct PendingDelete {
     path: String,
     name: String,
     is_dir: bool,
+    /// When triggered from a specific Finder pane (even an inactive split pane),
+    /// delete on THAT pane's SSH server rather than `active_ssh_profile()`.
+    pane_id: Option<String>,
 }
 
 /// A sidebar host / folder delete waiting for the user to confirm it
@@ -1494,6 +1550,14 @@ enum PendingOverwrite {
         profile: SessionProfile,
         remote_path: String,
         local_path: PathBuf,
+        name: String,
+    },
+    Relay {
+        src_profile: SessionProfile,
+        src_remote_path: String,
+        dst_profile: SessionProfile,
+        dst_dir: String,
+        dst_pane_id: String,
         name: String,
     },
 }
@@ -1681,6 +1745,8 @@ pub(crate) struct WeShellApp {
     tab_drop_target: Option<(String, DropZone)>,
     /// Tab index currently hovered while reordering tabs in the top tab bar.
     tab_bar_drop_idx: Option<usize>,
+    /// Live split-divider drag state for resizing adjacent split panes.
+    split_resize: Option<SplitResizeState>,
     /// True when dragging a split pane (`DragPane`) up onto the top tab bar to
     /// detach it back into its own top-level tab.
     tab_strip_pane_drop: bool,
@@ -2102,6 +2168,7 @@ impl WeShellApp {
             pane_drag_last_move: None,
             pane_drag_cooldown: None,
             tab_drop_target: None,
+            split_resize: None,
             tab_bar_drop_idx: None,
             tab_strip_pane_drop: false,
             tab_reorder_cooldown: None,
@@ -2252,11 +2319,15 @@ impl WeShellApp {
                         app.sftp.op_busy = None;
                         match res {
                             Ok(msg) => {
-                                app.sftp.status_msg = Some(msg);
+                                app.sftp.status_msg = Some(msg.clone());
+                                app.show_toast(msg);
                                 app.refresh_sftp();
+                                app.refresh_all_pane_finders();
                             }
                             Err(e) => {
-                                app.sftp.status_msg = Some(format!("操作失败: {e}"));
+                                let err_msg = format!("操作失败: {e}");
+                                app.sftp.status_msg = Some(err_msg.clone());
+                                app.show_toast(err_msg);
                             }
                         }
                         any_changed = true;
@@ -2280,23 +2351,38 @@ impl WeShellApp {
                         Err(TryRecvError::Disconnected) => return false,
                     }
                 });
+                let any_edit_msg = !edit_toasts.is_empty();
                 for msg in edit_toasts {
                     app.sftp.status_msg = Some(msg.clone());
                     app.show_toast(msg);
                     any_changed = true;
                 }
+                if any_edit_msg {
+                    app.refresh_all_pane_finders();
+                }
 
                 // Drain SFTP transfer progress
                 let mut refresh_after_upload = false;
+                let mut refresh_after_download = false;
+                let mut transfer_toasts: Vec<String> = Vec::new();
                 let mut finished_records: Vec<TransferRecord> = Vec::new();
                 for t in &mut app.sftp.transfers {
                     while let Ok(p) = t.rx.try_recv() {
                         let prev = t.state;
-                        if prev != TransferState::Done
-                            && p.state == TransferState::Done
-                            && p.direction == TransferDirection::Upload
+                        if prev != TransferState::Done && p.state == TransferState::Done {
+                            match p.direction {
+                                TransferDirection::Upload => refresh_after_upload = true,
+                                TransferDirection::Download => refresh_after_download = true,
+                            }
+                            transfer_toasts.push(format!("传输完成：{}", t.name));
+                        } else if prev != TransferState::Failed && p.state == TransferState::Failed
                         {
-                            refresh_after_upload = true;
+                            let detail = p
+                                .error
+                                .as_deref()
+                                .map(|e| format!("传输失败：{}（{e}）", t.name))
+                                .unwrap_or_else(|| format!("传输失败：{}", t.name));
+                            transfer_toasts.push(detail);
                         }
                         t.transferred = p.transferred;
                         t.total = p.total;
@@ -2314,8 +2400,17 @@ impl WeShellApp {
                         any_changed = true;
                     }
                 }
+                for msg in transfer_toasts {
+                    app.show_toast(msg);
+                }
                 if refresh_after_upload {
                     app.refresh_sftp();
+                }
+                if refresh_after_download {
+                    app.refresh_local();
+                }
+                if refresh_after_upload || refresh_after_download {
+                    app.refresh_all_pane_finders();
                 }
                 // Finished transfers leave the live list and become
                 // persisted history (newest first, max 50).
@@ -3544,6 +3639,7 @@ impl WeShellApp {
                         // Target vanished mid-drag: attach at root so session is never lost.
                         group.root = PaneNode::Split {
                             dir,
+                            ratio: 0.5,
                             first: Box::new(rest),
                             second: Box::new(PaneNode::Leaf(orphan)),
                         };
@@ -7334,6 +7430,7 @@ fn file_cells(
                                     path: full_for_rm.clone(),
                                     name: name_for_rm.clone(),
                                     is_dir,
+                                    pane_id: None,
                                 });
                                 cx.notify();
                             }))
@@ -8843,7 +8940,21 @@ fn file_cells(
                                     .text_color(c(0xffffffff))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let Some(profile) = this.active_ssh_profile() else {
+                                        let del_pane_id = this
+                                            .sftp
+                                            .confirm_delete
+                                            .as_ref()
+                                            .and_then(|d| d.pane_id.clone());
+                                        let profile = del_pane_id
+                                            .as_deref()
+                                            .and_then(|pid| {
+                                                this.tabs
+                                                    .iter()
+                                                    .enumerate()
+                                                    .find_map(|(ti, _)| this.pane_ssh_profile(ti, pid))
+                                            })
+                                            .or_else(|| this.active_ssh_profile());
+                                        let Some(profile) = profile else {
                                             this.sftp.confirm_delete = None;
                                             cx.notify();
                                             return;
@@ -9293,6 +9404,17 @@ fn file_cells(
                     selected_name: None,
                 },
             );
+        }
+    }
+
+    /// Refresh every open per-pane Finder (both local and remote) across all tabs
+    /// so transfers, deletes, mkdirs, and auto-uploads immediately reflect in the UI.
+    fn refresh_all_pane_finders(&mut self) {
+        let pane_ids: Vec<String> = self.pane_finders.keys().cloned().collect();
+        for pid in pane_ids {
+            if let Some(tab_idx) = self.tabs.iter().position(|g| g.root.find(&pid).is_some()) {
+                self.refresh_pane_finder(tab_idx, &pid);
+            }
         }
     }
 
@@ -10114,15 +10236,30 @@ fn file_cells(
                                 }
                             }),
                     ) {
-                        let dst_remote = Self::remote_join(&dst_dir, &drag.name);
-                        let dst_label = dst_prof.name.clone();
-                        this.start_sftp_relay(
-                            src_prof,
-                            drag.remote_path.clone(),
-                            dst_prof,
-                            dst_remote,
-                        );
-                        this.show_toast(format!("开始跨机传输 {} → {}", drag.name, dst_label));
+                        let has_conflict = this
+                            .pane_finders
+                            .get(&pid_drop_r2r)
+                            .is_some_and(|st| st.entries.iter().any(|e| e.name == drag.name));
+                        if has_conflict {
+                            this.confirm_overwrite = Some(PendingOverwrite::Relay {
+                                src_profile: src_prof,
+                                src_remote_path: drag.remote_path.clone(),
+                                dst_profile: dst_prof,
+                                dst_dir,
+                                dst_pane_id: pid_drop_r2r.clone(),
+                                name: drag.name.clone(),
+                            });
+                        } else {
+                            let dst_remote = Self::remote_join(&dst_dir, &drag.name);
+                            let dst_label = dst_prof.name.clone();
+                            this.start_sftp_relay(
+                                src_prof,
+                                drag.remote_path.clone(),
+                                dst_prof,
+                                dst_remote,
+                            );
+                            this.show_toast(format!("开始跨机传输 {} → {}", drag.name, dst_label));
+                        }
                     }
                     cx.notify();
                 }))
@@ -10245,6 +10382,15 @@ fn file_cells(
             PendingOverwrite::Download { name, .. } => (
                 "同名文件冲突（下载）",
                 format!("本地目录中已存在同名文件「{name}」。"),
+            ),
+            PendingOverwrite::Relay {
+                dst_profile, name, ..
+            } => (
+                "同名文件冲突（跨机传输）",
+                format!(
+                    "目标服务器 {} 中已存在同名文件「{name}」。",
+                    dst_profile.name
+                ),
             ),
         };
 
@@ -10400,6 +10546,43 @@ fn file_cells(
                                                     "已自动重命名并开始下载 {name}"
                                                 ));
                                             }
+                                            PendingOverwrite::Relay {
+                                                src_profile,
+                                                src_remote_path,
+                                                dst_profile,
+                                                dst_dir,
+                                                dst_pane_id,
+                                                name,
+                                            } => {
+                                                let existing: BTreeSet<String> = this
+                                                    .pane_finders
+                                                    .get(&dst_pane_id)
+                                                    .map(|st| {
+                                                        st.entries
+                                                            .iter()
+                                                            .map(|e| e.name.clone())
+                                                            .collect()
+                                                    })
+                                                    .unwrap_or_default();
+                                                let mut candidate = name.clone();
+                                                let mut idx = 1usize;
+                                                while existing.contains(&candidate) {
+                                                    candidate = append_unique_suffix(&name, idx);
+                                                    idx += 1;
+                                                }
+                                                let final_remote =
+                                                    Self::remote_join(&dst_dir, &candidate);
+                                                let dst_label = dst_profile.name.clone();
+                                                this.start_sftp_relay(
+                                                    src_profile,
+                                                    src_remote_path,
+                                                    dst_profile,
+                                                    final_remote,
+                                                );
+                                                this.show_toast(format!(
+                                                    "已保留原文件，跨机传输 {candidate} → {dst_label}"
+                                                ));
+                                            }
                                         }
                                         cx.notify();
                                     }))
@@ -10450,6 +10633,27 @@ fn file_cells(
                                                     local_path,
                                                 );
                                                 this.show_toast(format!("开始覆盖下载 {name}"));
+                                            }
+                                            PendingOverwrite::Relay {
+                                                src_profile,
+                                                src_remote_path,
+                                                dst_profile,
+                                                dst_dir,
+                                                name,
+                                                ..
+                                            } => {
+                                                let dst_remote =
+                                                    Self::remote_join(&dst_dir, &name);
+                                                let dst_label = dst_profile.name.clone();
+                                                this.start_sftp_relay(
+                                                    src_profile,
+                                                    src_remote_path,
+                                                    dst_profile,
+                                                    dst_remote,
+                                                );
+                                                this.show_toast(format!(
+                                                    "开始覆盖跨机传输 {name} → {dst_label}"
+                                                ));
                                             }
                                         }
                                         cx.notify();
@@ -12978,6 +13182,9 @@ fn file_cells(
         tab_idx: usize,
         active_pane_id: &str,
         multi_pane: bool,
+        path: &[bool],
+        extent_w: f32,
+        extent_h: f32,
         p: AppTheme,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -14302,16 +14509,204 @@ fn file_cells(
                     })
                     .into_any_element()
             }
-            PaneNode::Split { dir, first, second } => {
-                let first_el =
-                    self.render_pane_node(first, tab_idx, active_pane_id, multi_pane, p, cx);
-                let second_el =
-                    self.render_pane_node(second, tab_idx, active_pane_id, multi_pane, p, cx);
-                let container = match dir {
-                    SplitDir::Horizontal => div().flex_1().min_w_0().min_h_0().w_full().h_full().flex().flex_row(),
-                    SplitDir::Vertical => div().flex_1().min_w_0().min_h_0().w_full().h_full().flex().flex_col(),
+            PaneNode::Split {
+                dir,
+                ratio,
+                first,
+                second,
+            } => {
+                let r = ratio.clamp(0.15, 0.85);
+                let mut first_path = path.to_vec();
+                first_path.push(false);
+                let mut second_path = path.to_vec();
+                second_path.push(true);
+                let (w1, h1, w2, h2) = match dir {
+                    SplitDir::Horizontal => (
+                        (extent_w * r).max(80.0),
+                        extent_h,
+                        (extent_w * (1.0 - r)).max(80.0),
+                        extent_h,
+                    ),
+                    SplitDir::Vertical => (
+                        extent_w,
+                        (extent_h * r).max(60.0),
+                        extent_w,
+                        (extent_h * (1.0 - r)).max(60.0),
+                    ),
                 };
-                container.child(first_el).child(second_el).into_any_element()
+                let first_el = self.render_pane_node(
+                    first,
+                    tab_idx,
+                    active_pane_id,
+                    multi_pane,
+                    &first_path,
+                    w1,
+                    h1,
+                    p,
+                    cx,
+                );
+                let second_el = self.render_pane_node(
+                    second,
+                    tab_idx,
+                    active_pane_id,
+                    multi_pane,
+                    &second_path,
+                    w2,
+                    h2,
+                    p,
+                    cx,
+                );
+                let path_key: String = path
+                    .iter()
+                    .map(|b| if *b { '1' } else { '0' })
+                    .collect();
+                let is_resizing = self
+                    .split_resize
+                    .as_ref()
+                    .is_some_and(|rs| rs.tab_idx == tab_idx && rs.path == path);
+                let drag_path = path.to_vec();
+                let split_dir = *dir;
+                let axis_extent = match dir {
+                    SplitDir::Horizontal => extent_w.max(120.0),
+                    SplitDir::Vertical => extent_h.max(120.0),
+                };
+
+                let divider = match dir {
+                    SplitDir::Horizontal => div()
+                        .id(SharedString::from(format!("split-div-h-{tab_idx}-{path_key}")))
+                        .w(px(6.0))
+                        .h_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_col_resize()
+                        .hover(|s| s.bg(p.accent_soft))
+                        .when(is_resizing, |el| el.bg(p.accent_soft))
+                        .child(
+                            div()
+                                .w(px(if is_resizing { 2.0 } else { 1.0 }))
+                                .h_full()
+                                .bg(if is_resizing {
+                                    p.accent
+                                } else {
+                                    p.border_subtle
+                                }),
+                        ),
+                    SplitDir::Vertical => div()
+                        .id(SharedString::from(format!("split-div-v-{tab_idx}-{path_key}")))
+                        .h(px(6.0))
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_row_resize()
+                        .hover(|s| s.bg(p.accent_soft))
+                        .when(is_resizing, |el| el.bg(p.accent_soft))
+                        .child(
+                            div()
+                                .h(px(if is_resizing { 2.0 } else { 1.0 }))
+                                .w_full()
+                                .bg(if is_resizing {
+                                    p.accent
+                                } else {
+                                    p.border_subtle
+                                }),
+                        ),
+                }
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if ev.click_count >= 2 {
+                            if let Some(g) = this.tabs.get_mut(tab_idx) {
+                                g.root.set_split_ratio(&drag_path, 0.5);
+                            }
+                            this.split_resize = None;
+                            cx.notify();
+                            return;
+                        }
+                        let start_pos = match split_dir {
+                            SplitDir::Horizontal => f32::from(ev.position.x),
+                            SplitDir::Vertical => f32::from(ev.position.y),
+                        };
+                        this.split_resize = Some(SplitResizeState {
+                            tab_idx,
+                            path: drag_path.clone(),
+                            dir: split_dir,
+                            start_pos,
+                            start_ratio: r,
+                            extent_px: axis_extent,
+                        });
+                        cx.notify();
+                    }),
+                );
+
+                match dir {
+                    SplitDir::Horizontal => div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .w_full()
+                        .h_full()
+                        .flex()
+                        .flex_row()
+                        .child(
+                            div()
+                                .w(gpui::relative(r))
+                                .h_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .flex_shrink_0()
+                                .flex()
+                                .overflow_hidden()
+                                .child(first_el),
+                        )
+                        .child(divider)
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .flex()
+                                .overflow_hidden()
+                                .child(second_el),
+                        )
+                        .into_any_element(),
+                    SplitDir::Vertical => div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .w_full()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .h(gpui::relative(r))
+                                .w_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .flex_shrink_0()
+                                .flex()
+                                .overflow_hidden()
+                                .child(first_el),
+                        )
+                        .child(divider)
+                        .child(
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .flex()
+                                .overflow_hidden()
+                                .child(second_el),
+                        )
+                        .into_any_element(),
+                }
             }
         }
     }
@@ -15221,6 +15616,7 @@ fn file_cells(
                 ));
 
                 if !is_local {
+                    let pid_del = pid.clone();
                     let fpath_del = fpath.clone();
                     let fname_del = fname.clone();
                     box_el = box_el.child(menu_item(
@@ -15233,6 +15629,7 @@ fn file_cells(
                                 path: fpath_del.clone(),
                                 name: fname_del.clone(),
                                 is_dir,
+                                pane_id: Some(pid_del.clone()),
                             });
                         }),
                     ));
@@ -16118,11 +16515,20 @@ impl Render for WeShellApp {
         let main_area = if let Some(group) = self.tabs.get(self.active_tab) {
             let pane_count = group.root.count();
             let multi_pane = pane_count > 1;
+            let vp = window.viewport_size();
+            let main_w = (f32::from(vp.width)
+                - sidebar_width_px(self.sidebar_open)
+                - if self.sftp.open { 336.0 } else { 0.0 })
+            .max(240.0);
+            let main_h = (f32::from(vp.height) - 38.0 - 24.0).max(200.0);
             let panes_tree = self.render_pane_node(
                 &group.root,
                 self.active_tab,
                 &group.active_pane_id,
                 multi_pane,
+                &[],
+                main_w,
+                main_h,
                 p,
                 cx,
             );
@@ -16515,6 +16921,19 @@ impl Render for WeShellApp {
             .flex_col()
             .bg(p.bg_base)
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if let Some(rs) = this.split_resize.clone() {
+                    let cur = match rs.dir {
+                        SplitDir::Horizontal => f32::from(ev.position.x),
+                        SplitDir::Vertical => f32::from(ev.position.y),
+                    };
+                    let delta = (cur - rs.start_pos) / rs.extent_px.max(100.0);
+                    let next_ratio = (rs.start_ratio + delta).clamp(0.15, 0.85);
+                    if let Some(g) = this.tabs.get_mut(rs.tab_idx) {
+                        g.root.set_split_ratio(&rs.path, next_ratio);
+                        cx.notify();
+                    }
+                    return;
+                }
                 let Some(field) = this.input_drag_field else {
                     return;
                 };
@@ -16547,8 +16966,16 @@ impl Render for WeShellApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    let mut changed = false;
+                    if this.split_resize.is_some() {
+                        this.split_resize = None;
+                        changed = true;
+                    }
                     if this.input_drag_field.is_some() {
                         this.input_drag_field = None;
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 }),
