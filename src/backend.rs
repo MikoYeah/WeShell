@@ -1638,6 +1638,57 @@ pub fn spawn_sftp_upload(
     (control, rx)
 }
 
+/// Server-to-server direct file transfer (Server A -> local temp relay -> Server B),
+/// reporting live progress through the standard `TransferProgress` channel and
+/// always cleaning up the temporary relay file.
+pub fn spawn_sftp_relay(
+    src_profile: SessionProfile,
+    src_remote_path: String,
+    dst_profile: SessionProfile,
+    dst_remote_path: String,
+) -> (TransferControl, Receiver<TransferProgress>) {
+    let (tx, rx) = mpsc::channel();
+    let control = TransferControl::new();
+    let ctl = control.clone();
+    tokio_rt().spawn(async move {
+        let id = next_transfer_id();
+        let name = src_remote_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&src_remote_path)
+            .to_string();
+        let safe_name: String = name
+            .chars()
+            .map(|c| if c == '/' || c == '\\' || c == '\0' { '_' } else { c })
+            .collect();
+        let tmp_path = std::env::temp_dir().join(format!("weshell-relay-{id}-{safe_name}"));
+        let mut rep = ProgressReporter::new(tx, id, TransferDirection::Upload, name);
+        let res = match run_download(&src_profile, &src_remote_path, &tmp_path, &ctl, &mut rep).await
+        {
+            Ok(TransferOutcome::Done) => {
+                run_upload(&dst_profile, &tmp_path, &dst_remote_path, &ctl, &mut rep, false).await
+            }
+            other => other,
+        };
+        let _ = std::fs::remove_file(&tmp_path);
+        match res {
+            Ok(TransferOutcome::Done) => {
+                let (t, tot) = (rep.last_transferred, rep.last_total);
+                rep.send(t, tot, TransferState::Done, None)
+            }
+            Ok(TransferOutcome::Cancelled) => {
+                let (t, tot) = (rep.last_transferred, rep.last_total);
+                rep.send(t, tot, TransferState::Cancelled, None)
+            }
+            Err(e) => {
+                let (t, tot) = (rep.last_transferred, rep.last_total);
+                rep.send(t, tot, TransferState::Failed, Some(format!("{e}")))
+            }
+        }
+    });
+    (control, rx)
+}
+
 /// What the remote command said on stderr / how it exited, collected by
 /// a drain task that owns the channel's read half while the main loop
 /// sends on the write half. Without this, a remote failure is invisible:

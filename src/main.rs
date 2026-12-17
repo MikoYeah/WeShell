@@ -12,8 +12,9 @@ mod update;
 
 use backend::{
     spawn_fetch_stats, spawn_sftp_download, spawn_sftp_edit_remote, spawn_sftp_list,
-    spawn_sftp_mkdir, spawn_sftp_remove, spawn_sftp_upload, RemoteEntry, ServerStats,
-    TransferControl, TransferDirection, TransferProgress, TransferRecord, TransferState,
+    spawn_sftp_mkdir, spawn_sftp_relay, spawn_sftp_remove, spawn_sftp_upload, RemoteEntry,
+    ServerStats, TransferControl, TransferDirection, TransferProgress, TransferRecord,
+    TransferState,
 };
 use config::{
     clear_known_hosts, default_context_menu_items, delete_profile_secret, format_host,
@@ -839,15 +840,16 @@ fn remote_is_exec(perms: &str) -> bool {
 #[derive(Clone, PartialEq, Eq)]
 enum DropTarget {
     Sftp,
-    Terminal(String), // pane id
-    FinderLocal,
-    FinderRemote,
+    Terminal(String),     // pane id
+    FinderLocal(String),  // pane id
+    FinderRemote(String), // pane id
 }
 
-/// A remote file being dragged out of the Finder remote pane onto the local
-/// Finder pane to download directly into that local folder.
+/// A remote file being dragged out of a Remote Finder pane onto a Local pane
+/// (download) or another Remote SSH pane (server-to-server direct transfer).
 #[derive(Clone)]
 struct DragRemoteFile {
+    source_pane_id: String,
     remote_path: String,
     name: String,
     is_dir: bool,
@@ -3069,6 +3071,64 @@ impl WeShellApp {
             name,
             local_path: local_display,
             remote_path,
+            transferred: 0,
+            total: None,
+            speed_bps: 0,
+            eta_secs: None,
+            state: TransferState::Running,
+            error: None,
+            control,
+            rx,
+            started_epoch: now_epoch(),
+            elevated: false,
+            admin_denied: false,
+            profile_id,
+        });
+    }
+
+    /// Look up an SSH pane's effective `SessionProfile` (including any
+    /// runtime-learned password) by `pane_id`.
+    fn pane_ssh_profile(&self, tab_idx: usize, pane_id: &str) -> Option<SessionProfile> {
+        let pane = self.tabs.get(tab_idx)?.root.find(pane_id)?;
+        if pane.profile.kind != SessionKind::Ssh {
+            return None;
+        }
+        let mut prof = pane.profile.clone();
+        if let Some(pwd) = &pane.learned_password {
+            prof.password = Some(pwd.clone());
+        }
+        Some(prof)
+    }
+
+    /// Server-to-server direct file transfer (Server A -> local temp relay -> Server B).
+    fn start_sftp_relay(
+        &mut self,
+        src_profile: SessionProfile,
+        src_remote_path: String,
+        dst_profile: SessionProfile,
+        dst_remote_path: String,
+    ) {
+        let name = src_remote_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&src_remote_path)
+            .to_string();
+        let src_display = format!("{}@{}:{}", src_profile.username, src_profile.host, src_remote_path);
+        let profile_id = dst_profile.id.clone();
+        let (control, rx) = spawn_sftp_relay(
+            src_profile,
+            src_remote_path,
+            dst_profile,
+            dst_remote_path.clone(),
+        );
+        self.sftp.transfer_tab = TransferDirection::Upload;
+        self.sftp.collapsed.transfers = false;
+        self.sftp.transfers.push(TransferItem {
+            id: NEXT_UI_TRANSFER_ID.fetch_add(1, Ordering::SeqCst),
+            direction: TransferDirection::Upload,
+            name,
+            local_path: src_display,
+            remote_path: dst_remote_path,
             transferred: 0,
             total: None,
             speed_bps: 0,
@@ -9474,9 +9534,9 @@ fn file_cells(
         };
 
         let drop_target_here = if is_local {
-            DropTarget::FinderLocal
+            DropTarget::FinderLocal(pane_id.clone())
         } else {
-            DropTarget::FinderRemote
+            DropTarget::FinderRemote(pane_id.clone())
         };
         let drop_active = self.drop_hover == Some(drop_target_here.clone());
         let burst_here = self
@@ -9845,6 +9905,7 @@ fn file_cells(
             } else {
                 item_el.on_drag(
                     DragRemoteFile {
+                        source_pane_id: pane_id.clone(),
                         remote_path: full_path.clone(),
                         name: name.clone(),
                         is_dir,
@@ -9919,6 +9980,11 @@ fn file_cells(
         let pid_drop_local = pane_id.clone();
         let pid_drop_ext = pane_id.clone();
         let pid_drop_remote = pane_id.clone();
+        let pid_hover_local = pane_id.clone();
+        let pid_hover_ext = pane_id.clone();
+        let pid_hover_r2r = pane_id.clone();
+        let pid_drop_r2r = pane_id.clone();
+        let pid_hover_r2l = pane_id.clone();
 
         div()
             .id(SharedString::from(format!("pf-root-{pane_id}")))
@@ -9933,8 +9999,9 @@ fn file_cells(
             .when(!is_local, |el| {
                 el.on_drag_move(cx.listener(
                     move |this, event: &DragMoveEvent<DragLocalFile>, _, cx| {
+                        let target = DropTarget::FinderRemote(pid_hover_local.clone());
                         if !event.bounds.contains(&event.event.position) {
-                            if this.drop_hover == Some(DropTarget::FinderRemote) {
+                            if this.drop_hover == Some(target) {
                                 this.drop_hover = None;
                                 this.drop_cursor_pos = None;
                                 cx.notify();
@@ -9945,7 +10012,7 @@ fn file_cells(
                             event.event.position.x - event.bounds.origin.x,
                             event.event.position.y - event.bounds.origin.y,
                         );
-                        this.drop_hover = Some(DropTarget::FinderRemote);
+                        this.drop_hover = Some(target);
                         this.drop_cursor_pos = Some(local);
                         cx.notify();
                         cx.stop_propagation();
@@ -9954,14 +10021,19 @@ fn file_cells(
                 .on_drop(cx.listener(move |this, drag: &DragLocalFile, _, cx| {
                     let pos = this.drop_cursor_pos.take();
                     this.drop_hover = None;
-                    this.portal_burst = Some((DropTarget::FinderRemote, pos, Instant::now()));
+                    this.portal_burst = Some((
+                        DropTarget::FinderRemote(pid_drop_local.clone()),
+                        pos,
+                        Instant::now(),
+                    ));
                     this.upload_into_pane_finder(tab_idx, &pid_drop_local, vec![drag.path.clone()]);
                     cx.notify();
                 }))
                 .on_drag_move(cx.listener(
                     move |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                        let target = DropTarget::FinderRemote(pid_hover_ext.clone());
                         if !event.bounds.contains(&event.event.position) {
-                            if this.drop_hover == Some(DropTarget::FinderRemote) {
+                            if this.drop_hover == Some(target) {
                                 this.drop_hover = None;
                                 this.drop_cursor_pos = None;
                                 cx.notify();
@@ -9972,7 +10044,7 @@ fn file_cells(
                             event.event.position.x - event.bounds.origin.x,
                             event.event.position.y - event.bounds.origin.y,
                         );
-                        this.drop_hover = Some(DropTarget::FinderRemote);
+                        this.drop_hover = Some(target);
                         this.drop_cursor_pos = Some(local);
                         cx.notify();
                         cx.stop_propagation();
@@ -9981,16 +10053,25 @@ fn file_cells(
                 .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
                     let pos = this.drop_cursor_pos.take();
                     this.drop_hover = None;
-                    this.portal_burst = Some((DropTarget::FinderRemote, pos, Instant::now()));
+                    this.portal_burst = Some((
+                        DropTarget::FinderRemote(pid_drop_ext.clone()),
+                        pos,
+                        Instant::now(),
+                    ));
                     this.upload_into_pane_finder(tab_idx, &pid_drop_ext, paths.paths().to_vec());
                     cx.notify();
                 }))
-            })
-            .when(is_local, |el| {
-                el.on_drag_move(cx.listener(
+                // Server-to-server direct drag-and-drop (Remote Finder A -> Remote Finder B):
+                // show the same 60fps Spacetime Portal Vortex and relay the file directly!
+                .on_drag_move(cx.listener(
                     move |this, event: &DragMoveEvent<DragRemoteFile>, _, cx| {
+                        let drag = event.drag(cx);
+                        if drag.source_pane_id == pid_hover_r2r {
+                            return;
+                        }
+                        let target = DropTarget::FinderRemote(pid_hover_r2r.clone());
                         if !event.bounds.contains(&event.event.position) {
-                            if this.drop_hover == Some(DropTarget::FinderLocal) {
+                            if this.drop_hover == Some(target) {
                                 this.drop_hover = None;
                                 this.drop_cursor_pos = None;
                                 cx.notify();
@@ -10001,7 +10082,68 @@ fn file_cells(
                             event.event.position.x - event.bounds.origin.x,
                             event.event.position.y - event.bounds.origin.y,
                         );
-                        this.drop_hover = Some(DropTarget::FinderLocal);
+                        this.drop_hover = Some(target);
+                        this.drop_cursor_pos = Some(local);
+                        cx.notify();
+                        cx.stop_propagation();
+                    },
+                ))
+                .on_drop(cx.listener(move |this, drag: &DragRemoteFile, _, cx| {
+                    if drag.source_pane_id == pid_drop_r2r {
+                        return;
+                    }
+                    let pos = this.drop_cursor_pos.take();
+                    this.drop_hover = None;
+                    this.portal_burst = Some((
+                        DropTarget::FinderRemote(pid_drop_r2r.clone()),
+                        pos,
+                        Instant::now(),
+                    ));
+                    if drag.is_dir {
+                        this.show_toast("暂不支持整文件夹跨机传输，请拖单个文件".to_string());
+                    } else if let (Some(src_prof), Some(dst_prof), Some(dst_dir)) = (
+                        this.pane_ssh_profile(tab_idx, &drag.source_pane_id),
+                        this.pane_ssh_profile(tab_idx, &pid_drop_r2r),
+                        this.pane_finders
+                            .get(&pid_drop_r2r)
+                            .map(|s| {
+                                if s.listed_path.is_empty() {
+                                    s.path.clone()
+                                } else {
+                                    s.listed_path.clone()
+                                }
+                            }),
+                    ) {
+                        let dst_remote = Self::remote_join(&dst_dir, &drag.name);
+                        let dst_label = dst_prof.name.clone();
+                        this.start_sftp_relay(
+                            src_prof,
+                            drag.remote_path.clone(),
+                            dst_prof,
+                            dst_remote,
+                        );
+                        this.show_toast(format!("开始跨机传输 {} → {}", drag.name, dst_label));
+                    }
+                    cx.notify();
+                }))
+            })
+            .when(is_local, |el| {
+                el.on_drag_move(cx.listener(
+                    move |this, event: &DragMoveEvent<DragRemoteFile>, _, cx| {
+                        let target = DropTarget::FinderLocal(pid_hover_r2l.clone());
+                        if !event.bounds.contains(&event.event.position) {
+                            if this.drop_hover == Some(target) {
+                                this.drop_hover = None;
+                                this.drop_cursor_pos = None;
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        let local = point(
+                            event.event.position.x - event.bounds.origin.x,
+                            event.event.position.y - event.bounds.origin.y,
+                        );
+                        this.drop_hover = Some(target);
                         this.drop_cursor_pos = Some(local);
                         cx.notify();
                         cx.stop_propagation();
@@ -10010,17 +10152,26 @@ fn file_cells(
                 .on_drop(cx.listener(move |this, drag: &DragRemoteFile, _, cx| {
                     let pos = this.drop_cursor_pos.take();
                     this.drop_hover = None;
-                    this.portal_burst = Some((DropTarget::FinderLocal, pos, Instant::now()));
+                    this.portal_burst = Some((
+                        DropTarget::FinderLocal(pid_drop_remote.clone()),
+                        pos,
+                        Instant::now(),
+                    ));
                     if drag.is_dir {
                         this.show_toast("暂不支持整文件夹拖拽下载，请拖单个文件".to_string());
                     } else if let Some(dest_dir) =
                         this.pane_finders.get(&pid_drop_remote).map(|s| s.path.clone())
                     {
-                        let mut ssh_panes = Vec::new();
-                        if let Some(g) = this.tabs.get(tab_idx) {
-                            g.root.collect_ssh_panes(&mut ssh_panes);
-                        }
-                        if let Some((_, prof)) = ssh_panes.into_iter().next() {
+                        let src_prof = this
+                            .pane_ssh_profile(tab_idx, &drag.source_pane_id)
+                            .or_else(|| {
+                                let mut ssh_panes = Vec::new();
+                                if let Some(g) = this.tabs.get(tab_idx) {
+                                    g.root.collect_ssh_panes(&mut ssh_panes);
+                                }
+                                ssh_panes.into_iter().next().map(|(_, p)| p)
+                            });
+                        if let Some(prof) = src_prof {
                             let local_target = PathBuf::from(dest_dir).join(&drag.name);
                             this.queue_download_with_check(
                                 prof,
@@ -13232,9 +13383,9 @@ fn file_cells(
                         );
                         cx.notify();
                     }))
-                    // Internal drag from a remote Finder pane onto a Local
-                    // Terminal pane: show the same spacetime portal vortex and
-                    // download straight into that local terminal's cwd!
+                    // Internal drag from a remote Finder pane onto either:
+                    // 1) a Local Terminal pane -> download into that terminal's cwd
+                    // 2) a DIFFERENT Remote SSH Terminal pane -> direct server-to-server relay!
                     .on_drag_move(cx.listener({
                         let pid = pane_id.clone();
                         move |this, event: &DragMoveEvent<DragRemoteFile>, _, cx| {
@@ -13242,12 +13393,21 @@ fn file_cells(
                                 cx.stop_propagation();
                                 return;
                             }
-                            let is_local_pane = this
+                            let drag = event.drag(cx);
+                            if drag.source_pane_id == pid {
+                                return;
+                            }
+                            let accepts = this
                                 .tabs
                                 .get(tab_idx)
                                 .and_then(|g| g.root.find(&pid))
-                                .is_some_and(|p| p.profile.kind == SessionKind::LocalShell);
-                            if !is_local_pane {
+                                .is_some_and(|p| {
+                                    matches!(
+                                        p.profile.kind,
+                                        SessionKind::LocalShell | SessionKind::Ssh
+                                    )
+                                });
+                            if !accepts {
                                 return;
                             }
                             let target = DropTarget::Terminal(pid.clone());
@@ -13272,49 +13432,90 @@ fn file_cells(
                     .on_drop(cx.listener({
                         let pid = pane_id.clone();
                         move |this, drag: &DragRemoteFile, _, cx| {
-                            if this.any_overlay_open() {
+                            if this.any_overlay_open() || drag.source_pane_id == pid {
                                 return;
                             }
-                            let local_cwd = this
+                            let pane_kind = this
                                 .tabs
                                 .get(tab_idx)
                                 .and_then(|g| g.root.find(&pid))
-                                .filter(|p| p.profile.kind == SessionKind::LocalShell)
-                                .map(|p| {
-                                    p.prompt_cwd()
+                                .map(|p| p.profile.kind.clone());
+                            let pos = this.drop_cursor_pos.take();
+                            this.drop_hover = None;
+                            match pane_kind {
+                                Some(SessionKind::LocalShell) => {
+                                    let dest_dir = this
+                                        .tabs
+                                        .get(tab_idx)
+                                        .and_then(|g| g.root.find(&pid))
+                                        .and_then(|p| p.prompt_cwd())
                                         .map(|c| expand_tilde_path(&c))
                                         .filter(|dir| dir.is_dir())
                                         .or_else(dirs::home_dir)
-                                        .unwrap_or_else(|| PathBuf::from("."))
-                                });
-                            let Some(dest_dir) = local_cwd else {
-                                this.drop_hover = None;
-                                this.drop_cursor_pos = None;
-                                cx.notify();
-                                return;
-                            };
-                            let pos = this.drop_cursor_pos.take();
-                            this.drop_hover = None;
-                            this.portal_burst =
-                                Some((DropTarget::Terminal(pid.clone()), pos, Instant::now()));
-                            if drag.is_dir {
-                                this.show_toast(
-                                    "暂不支持整文件夹拖拽下载，请拖单个文件".to_string(),
-                                );
-                            } else {
-                                let mut ssh_panes = Vec::new();
-                                if let Some(g) = this.tabs.get(tab_idx) {
-                                    g.root.collect_ssh_panes(&mut ssh_panes);
+                                        .unwrap_or_else(|| PathBuf::from("."));
+                                    this.portal_burst = Some((
+                                        DropTarget::Terminal(pid.clone()),
+                                        pos,
+                                        Instant::now(),
+                                    ));
+                                    if drag.is_dir {
+                                        this.show_toast(
+                                            "暂不支持整文件夹拖拽下载，请拖单个文件".to_string(),
+                                        );
+                                    } else if let Some(prof) =
+                                        this.pane_ssh_profile(tab_idx, &drag.source_pane_id)
+                                    {
+                                        let local_target = dest_dir.join(&drag.name);
+                                        this.queue_download_with_check(
+                                            prof,
+                                            drag.remote_path.clone(),
+                                            local_target,
+                                            drag.name.clone(),
+                                        );
+                                    }
                                 }
-                                if let Some((_, prof)) = ssh_panes.into_iter().next() {
-                                    let local_target = dest_dir.join(&drag.name);
-                                    this.queue_download_with_check(
-                                        prof,
-                                        drag.remote_path.clone(),
-                                        local_target,
-                                        drag.name.clone(),
-                                    );
+                                Some(SessionKind::Ssh) => {
+                                    this.portal_burst = Some((
+                                        DropTarget::Terminal(pid.clone()),
+                                        pos,
+                                        Instant::now(),
+                                    ));
+                                    if drag.is_dir {
+                                        this.show_toast(
+                                            "暂不支持整文件夹跨机传输，请拖单个文件".to_string(),
+                                        );
+                                    } else if let (Some(src_prof), Some(dst_prof)) = (
+                                        this.pane_ssh_profile(tab_idx, &drag.source_pane_id),
+                                        this.pane_ssh_profile(tab_idx, &pid),
+                                    ) {
+                                        let dst_dir = this
+                                            .tabs
+                                            .get(tab_idx)
+                                            .and_then(|g| g.root.find(&pid))
+                                            .and_then(|p| p.prompt_cwd())
+                                            .map(|c| {
+                                                normalize_remote_path(
+                                                    &c,
+                                                    this.sftp.remote_home.as_deref(),
+                                                )
+                                            })
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or_else(|| ".".to_string());
+                                        let dst_remote = Self::remote_join(&dst_dir, &drag.name);
+                                        let dst_label = dst_prof.name.clone();
+                                        this.start_sftp_relay(
+                                            src_prof,
+                                            drag.remote_path.clone(),
+                                            dst_prof,
+                                            dst_remote,
+                                        );
+                                        this.show_toast(format!(
+                                            "开始跨机传输 {} → {}",
+                                            drag.name, dst_label
+                                        ));
+                                    }
                                 }
+                                _ => {}
                             }
                             cx.notify();
                         }
