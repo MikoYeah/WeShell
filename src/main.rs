@@ -738,6 +738,13 @@ enum ContextTarget {
         clicked_url: Option<String>,
         multi_pane: bool,
     },
+    FinderFile {
+        pane_id: String,
+        name: String,
+        full_path: String,
+        is_dir: bool,
+        is_local: bool,
+    },
 }
 
 struct ContextMenuState {
@@ -1458,6 +1465,37 @@ fn append_unique_suffix(name: &str, n: usize) -> String {
     format!("{name} ({n})")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FinderViewMode {
+    Grid,
+    List,
+}
+
+struct PaneFinderState {
+    is_local: bool,
+    path: String,
+    listed_path: String,
+    entries: Vec<RemoteEntry>,
+    loading: bool,
+    rx: Option<Receiver<anyhow::Result<(String, Vec<RemoteEntry>)>>>,
+    view_mode: FinderViewMode,
+    selected_name: Option<String>,
+}
+
+fn local_entries_as_remote(path: &PathBuf) -> Vec<RemoteEntry> {
+    load_local_entries(path)
+        .into_iter()
+        .map(|e| RemoteEntry {
+            name: e.name,
+            is_dir: e.is_dir,
+            size: e.size,
+            perms: e.perms,
+            owner: String::new(),
+            modified: e.modified.to_string(),
+        })
+        .collect()
+}
+
 struct MonitorState {
     open: bool,
     stats: Option<ServerStats>,
@@ -1583,6 +1621,8 @@ pub(crate) struct WeShellApp {
     portal_burst: Option<(DropTarget, Option<Point<Pixels>>, Instant)>,
     /// (Pane id, drop zone) currently hovered by a pane drag (swap or re-split).
     pane_drop_target: Option<(String, DropZone)>,
+    /// Last live-reflow action applied during an active pane drag (prevents jitter).
+    pane_drag_last_move: Option<(String, DropZone)>,
     /// (Pane id, edge zone) currently hovered by a tab drag (split target).
     tab_drop_target: Option<(String, DropZone)>,
     /// Tab index currently hovered while reordering tabs in the top tab bar.
@@ -1597,8 +1637,9 @@ pub(crate) struct WeShellApp {
     term_search_regex_err: bool,
     term_search_matches: Vec<crate::terminal::TermSearchMatch>,
     term_search_idx: usize,
-    /// Full-workspace dual-pane macOS Finder file mode (Local <-> Remote SFTP).
-    finder_mode: bool,
+    /// Per-pane macOS Finder file mode state (keyed by pane_id so right-clicking
+    /// the left pane ONLY flips the left pane, never touching sibling panes).
+    pane_finders: BTreeMap<String, PaneFinderState>,
 }
 
 fn human_size(bytes: u64) -> String {
@@ -1993,6 +2034,7 @@ impl WeShellApp {
             drop_cursor_pos: None,
             portal_burst: None,
             pane_drop_target: None,
+            pane_drag_last_move: None,
             tab_drop_target: None,
             tab_bar_drop_idx: None,
             confirm_overwrite: None,
@@ -2003,7 +2045,7 @@ impl WeShellApp {
             term_search_regex_err: false,
             term_search_matches: Vec::new(),
             term_search_idx: 0,
-            finder_mode: false,
+            pane_finders: BTreeMap::new(),
         };
 
         cx.spawn(async move |this, cx| loop {
@@ -2408,13 +2450,42 @@ impl WeShellApp {
                 // active any more.
                 if !cx.has_active_drag()
                     && (app.pane_drop_target.is_some()
+                        || app.pane_drag_last_move.is_some()
                         || app.tab_drop_target.is_some()
                         || app.tab_bar_drop_idx.is_some())
                 {
                     app.pane_drop_target = None;
+                    app.pane_drag_last_move = None;
                     app.tab_drop_target = None;
                     app.tab_bar_drop_idx = None;
                     any_changed = true;
+                }
+
+                // Drain per-pane Finder SFTP listing results
+                let mut finished_finders = Vec::new();
+                for (pid, st) in &app.pane_finders {
+                    if let Some(rx) = &st.rx {
+                        if let Ok(res) = rx.try_recv() {
+                            finished_finders.push((pid.clone(), res));
+                        }
+                    }
+                }
+                for (pid, res) in finished_finders {
+                    if let Some(st) = app.pane_finders.get_mut(&pid) {
+                        st.loading = false;
+                        st.rx = None;
+                        match res {
+                            Ok((resolved_path, entries)) => {
+                                st.path = resolved_path.clone();
+                                st.listed_path = resolved_path;
+                                st.entries = entries;
+                            }
+                            Err(e) => {
+                                app.show_toast(format!("目录读取失败：{e}"));
+                            }
+                        }
+                        any_changed = true;
+                    }
                 }
 
                 // Drain per-pane Monitor stats + periodic poll every 4s for all SSH panes
@@ -3057,7 +3128,7 @@ impl WeShellApp {
             self.start_sftp_upload(profile.clone(), local, remote, false);
         }
         // Open the drawer so the transfer progress is visible.
-        if !self.sftp.open && !self.finder_mode {
+        if !self.sftp.open && self.pane_finders.is_empty() {
             self.sftp.open = true;
             self.refresh_sftp();
         }
@@ -4732,6 +4803,11 @@ impl WeShellApp {
                     .pt_1()
                     .pb_2()
                     .overflow_y_scroll()
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        // Prevent macOS transparent titlebar from treating a tab
+                        // drag as a window-move drag!
+                        window.prevent_default();
+                    })
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -8596,142 +8672,509 @@ fn file_cells(
         list.into_any_element()
     }
 
-    fn enter_finder_mode(&mut self) {
-        let Some(profile) = self.active_ssh_profile() else {
-            self.show_toast("仅 SSH 会话支持访达双栏文件模式".to_string());
+    /// Turn ONLY the specified pane into native macOS Finder file mode
+    /// (works for both SSH panes and Local Terminal panes without touching
+    /// any sibling panes!).
+    fn enter_pane_finder(&mut self, tab_idx: usize, pane_id: &str) {
+        let Some(pane) = self
+            .tabs
+            .get(tab_idx)
+            .and_then(|g| g.root.find(pane_id))
+        else {
             return;
         };
-        // Sync remote path to the active terminal pane's current working dir if available.
-        if let Some(cwd) = self
-            .tabs
-            .get(self.active_tab)
-            .and_then(|g| g.active_pane())
-            .and_then(|pane| pane.prompt_cwd())
-        {
-            let target = normalize_remote_path(&cwd, self.sftp.remote_home.as_deref());
-            if !target.is_empty() {
-                self.sftp.current_path = target;
+        let is_local = pane.profile.kind != SessionKind::Ssh;
+        let cwd_opt = pane.prompt_cwd();
+        if is_local {
+            let start_dir = cwd_opt
+                .as_deref()
+                .map(|c| {
+                    if let Some(rest) = c.strip_prefix("~/") {
+                        dirs::home_dir()
+                            .unwrap_or_else(|| PathBuf::from("."))
+                            .join(rest)
+                    } else if c == "~" {
+                        dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+                    } else {
+                        PathBuf::from(c)
+                    }
+                })
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| {
+                    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+                });
+            let entries = local_entries_as_remote(&start_dir);
+            let path_str = start_dir.to_string_lossy().into_owned();
+            self.pane_finders.insert(
+                pane_id.to_string(),
+                PaneFinderState {
+                    is_local: true,
+                    path: path_str.clone(),
+                    listed_path: path_str,
+                    entries,
+                    loading: false,
+                    rx: None,
+                    view_mode: FinderViewMode::Grid,
+                    selected_name: None,
+                },
+            );
+        } else {
+            let mut prof = pane.profile.clone();
+            if let Some(pwd) = &pane.learned_password {
+                prof.password = Some(pwd.clone());
             }
+            let start_path = cwd_opt
+                .as_deref()
+                .map(|c| normalize_remote_path(c, self.sftp.remote_home.as_deref()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "~".to_string());
+            let (tx, rx) = mpsc::channel();
+            spawn_sftp_list(prof, start_path.clone(), tx);
+            self.pane_finders.insert(
+                pane_id.to_string(),
+                PaneFinderState {
+                    is_local: false,
+                    path: start_path.clone(),
+                    listed_path: start_path,
+                    entries: Vec::new(),
+                    loading: true,
+                    rx: Some(rx),
+                    view_mode: FinderViewMode::Grid,
+                    selected_name: None,
+                },
+            );
         }
-        self.sftp.local.entries = load_local_entries(&self.sftp.local.current_path);
-        self.sftp.drawer_pane_id = self
-            .tabs
-            .get(self.active_tab)
-            .map(|g| g.active_pane_id.clone());
-        let _ = profile;
-        self.refresh_sftp();
-        self.finder_mode = true;
     }
 
-    /// Full-workspace macOS Finder Dual-Pane Mode:
-    /// Left pane = Local Mac folder | Right pane = Remote SSH folder.
-    /// Supports bidirectional drag-and-drop (Local -> Remote uploads with
-    /// portal vortex; Remote -> Local downloads straight into the open local
-    /// folder) and double-click remote files to edit locally with auto-upload.
-    fn render_finder_workspace(
+    fn refresh_pane_finder(&mut self, tab_idx: usize, pane_id: &str) {
+        let Some((is_local, path)) = self
+            .pane_finders
+            .get(pane_id)
+            .map(|st| (st.is_local, st.path.clone()))
+        else {
+            return;
+        };
+        if is_local {
+            let pb = PathBuf::from(&path);
+            let entries = local_entries_as_remote(&pb);
+            if let Some(st) = self.pane_finders.get_mut(pane_id) {
+                st.entries = entries;
+                st.listed_path = path;
+                st.loading = false;
+            }
+        } else if let Some(pane) = self.tabs.get(tab_idx).and_then(|g| g.root.find(pane_id)) {
+            let mut prof = pane.profile.clone();
+            if let Some(pwd) = &pane.learned_password {
+                prof.password = Some(pwd.clone());
+            }
+            let (tx, rx) = mpsc::channel();
+            spawn_sftp_list(prof, path, tx);
+            if let Some(st) = self.pane_finders.get_mut(pane_id) {
+                st.loading = true;
+                st.rx = Some(rx);
+            }
+        }
+    }
+
+    /// Upload local file(s) into a specific SSH pane's Finder directory (with
+    /// same-name overwrite confirmation!).
+    fn upload_into_pane_finder(&mut self, tab_idx: usize, pane_id: &str, paths: Vec<PathBuf>) {
+        let Some(pane) = self.tabs.get(tab_idx).and_then(|g| g.root.find(pane_id)) else {
+            return;
+        };
+        if pane.profile.kind != SessionKind::Ssh {
+            return;
+        }
+        let mut profile = pane.profile.clone();
+        if let Some(pwd) = &pane.learned_password {
+            profile.password = Some(pwd.clone());
+        }
+        let Some(st) = self.pane_finders.get(pane_id) else {
+            return;
+        };
+        let dest = if st.listed_path.is_empty() {
+            st.path.clone()
+        } else {
+            st.listed_path.clone()
+        };
+        let existing_names: BTreeSet<String> =
+            st.entries.iter().map(|e| e.name.clone()).collect();
+        let mut files: Vec<(PathBuf, String)> = Vec::new();
+        let mut conflicts = Vec::new();
+        for p in &paths {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "file".to_string());
+            if existing_names.contains(&name) {
+                conflicts.push(name.clone());
+            }
+            let remote = Self::remote_join(&dest, &name);
+            collect_upload_files(p, &remote, &mut files);
+        }
+        if files.is_empty() {
+            self.show_toast("没有可上传的文件（空文件夹不会上传）".to_string());
+            return;
+        }
+        if !conflicts.is_empty() {
+            self.confirm_overwrite = Some(PendingOverwrite::Upload {
+                profile,
+                files,
+                conflict_names: conflicts,
+            });
+            return;
+        }
+        let n = files.len();
+        for (local, remote) in files {
+            self.start_sftp_upload(profile.clone(), local, remote, false);
+        }
+        self.show_toast(format!(
+            "开始上传 {n} 个文件到 {}",
+            Self::display_remote_dir(&dest)
+        ));
+    }
+
+    /// Native macOS Finder-style large icon (layered sky-blue folder OR crisp
+    /// white dog-eared document card with color-coded extension badge).
+    fn render_macos_finder_icon(name: &str, is_dir: bool, is_light: bool) -> gpui::AnyElement {
+        if is_dir {
+            return div()
+                .relative()
+                .w(px(56.0))
+                .h(px(46.0))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(2.0))
+                        .w(px(22.0))
+                        .h(px(10.0))
+                        .rounded_tl(px(4.0))
+                        .rounded_tr(px(4.0))
+                        .bg(c(0x3ba6f4ff)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(5.0))
+                        .left(px(0.0))
+                        .right(px(0.0))
+                        .bottom(px(2.0))
+                        .rounded(px(6.0))
+                        .bg(c(0x4cb5faff)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(11.0))
+                        .left(px(0.0))
+                        .right(px(0.0))
+                        .bottom(px(0.0))
+                        .rounded(px(6.0))
+                        .bg(c(0x66c7ffff))
+                        .border_t_1()
+                        .border_color(c(0x9be0ffff))
+                        .shadow_sm(),
+                )
+                .into_any_element();
+        }
+
+        let ext_raw = name
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_uppercase())
+            .filter(|e| !e.is_empty() && e.len() <= 5)
+            .unwrap_or_default();
+        let (badge_bg, badge_fg) = match ext_raw.as_str() {
+            "YAML" | "YML" => (c(0x007affff), c(0xffffffff)),
+            "ZIP" | "TAR" | "GZ" | "XZ" | "TGZ" => (c(0x64748bff), c(0xffffffff)),
+            "JAR" | "JAVA" => (c(0xd97706ff), c(0xffffffff)),
+            "PDF" => (c(0xef4444ff), c(0xffffffff)),
+            "JSON" | "TOML" | "CONF" | "ENV" | "INI" => (c(0x475569ff), c(0xffffffff)),
+            "SH" | "ZSH" | "BASH" => (c(0x16a34aff), c(0xffffffff)),
+            "RS" | "PY" | "TS" | "JS" | "GO" => (c(0x6366f1ff), c(0xffffffff)),
+            _ => (c(0x94a3b8ff), c(0xffffffff)),
+        };
+        let sheet_bg = if is_light { c(0xffffffff) } else { c(0x272a30ff) };
+        let sheet_border = if is_light { c(0xd8dce3ff) } else { c(0x3f4450ff) };
+        let fold_bg = if is_light { c(0xe8ecf2ff) } else { c(0x363b45ff) };
+
+        div()
+            .relative()
+            .w(px(44.0))
+            .h(px(52.0))
+            .flex_shrink_0()
+            .rounded(px(5.0))
+            .bg(sheet_bg)
+            .border_1()
+            .border_color(sheet_border)
+            .shadow_sm()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .p(px(5.0))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .right(px(0.0))
+                    .size(px(11.0))
+                    .rounded_bl(px(3.0))
+                    .bg(fold_bg)
+                    .border_b_1()
+                    .border_l_1()
+                    .border_color(sheet_border),
+            )
+            .child(
+                div()
+                    .pt(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(div().w(px(20.0)).h(px(2.0)).rounded_full().bg(fold_bg))
+                    .child(div().w(px(28.0)).h(px(2.0)).rounded_full().bg(fold_bg))
+                    .child(div().w(px(24.0)).h(px(2.0)).rounded_full().bg(fold_bg)),
+            )
+            .when(!ext_raw.is_empty(), |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .h(px(14.0))
+                        .rounded(px(3.0))
+                        .bg(badge_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_family("Menlo")
+                        .text_size(px(8.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(badge_fg)
+                        .child(ext_raw),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Render native macOS Finder file view inside ONE specific pane (leaving
+    /// all sibling panes completely untouched!).
+    fn render_pane_finder(
         &self,
+        pane: &TerminalTab,
+        tab_idx: usize,
         p: AppTheme,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let host_label = self
-            .active_ssh_profile()
-            .map(|prof| format!("{} ({})", prof.name, prof.host))
-            .unwrap_or_else(|| "SSH 服务器".to_string());
-        let local_path_disp = shorten_home(&self.sftp.local.current_path.to_string_lossy());
-        let remote_path_disp = Self::display_remote_dir(&self.sftp.current_path);
-        let remote_base = if self.sftp.listed_path.is_empty() {
-            self.sftp.current_path.clone()
+    ) -> gpui::AnyElement {
+        let Some(st) = self.pane_finders.get(&pane.id) else {
+            return div().into_any_element();
+        };
+        let pane_id = pane.id.clone();
+        let is_local = st.is_local;
+        let view_mode = st.view_mode;
+        let selected_name = st.selected_name.clone();
+        let path_disp = if is_local {
+            shorten_home(&st.path)
         } else {
-            self.sftp.listed_path.clone()
+            Self::display_remote_dir(&st.path)
+        };
+        let base_dir = if st.listed_path.is_empty() {
+            st.path.clone()
+        } else {
+            st.listed_path.clone()
         };
 
-        let local_drop_active = self.drop_hover == Some(DropTarget::FinderLocal);
-        let remote_drop_active = self.drop_hover == Some(DropTarget::FinderRemote);
-        let remote_burst = self
+        let drop_target_here = if is_local {
+            DropTarget::FinderLocal
+        } else {
+            DropTarget::FinderRemote
+        };
+        let drop_active = self.drop_hover == Some(drop_target_here.clone());
+        let burst_here = self
             .portal_burst
             .as_ref()
-            .filter(|(t, _, _)| *t == DropTarget::FinderRemote)
+            .filter(|(t, _, _)| *t == drop_target_here)
             .map(|(_, pos, at)| (*pos, (at.elapsed().as_secs_f32() / 0.42).min(1.0)));
 
-        // Quick local shortcut helper (主目录 / 桌面 / 下载)
-        let quick_local_btn = |id: &'static str, label: &'static str, sub: Option<&'static str>| {
-            div()
-                .id(id)
-                .h(px(24.0))
-                .px(px(8.0))
-                .rounded(px(5.0))
-                .bg(p.bg_elevated)
-                .hover(|s| s.bg(p.bg_hover))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .text_size(px(11.0))
-                .text_color(p.text_secondary)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(mut dir) = dirs::home_dir() {
-                        if let Some(s) = sub {
-                            let candidate = dir.join(s);
-                            if candidate.is_dir() {
-                                dir = candidate;
-                            }
-                        }
-                        this.sftp.local.current_path = dir;
-                        this.sftp.local.entries = load_local_entries(&this.sftp.local.current_path);
-                        cx.notify();
-                    }
-                }))
-                .child(label)
-        };
-
-        // Top header bar
-        let header = div()
-            .h(px(40.0))
-            .px(px(14.0))
-            .bg(p.bg_titlebar)
+        let pid_up = pane_id.clone();
+        let pid_grid = pane_id.clone();
+        let pid_list = pane_id.clone();
+        let pid_ref = pane_id.clone();
+        let pid_back = pane_id.clone();
+        let toolbar = div()
+            .h(px(34.0))
+            .px(px(10.0))
+            .bg(p.bg_sidebar)
             .border_b_1()
             .border_color(p.border_subtle)
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_between()
-            .gap_3()
+            .gap(px(8.0))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(icon("icons/folder-open.svg", 15.0, p.accent))
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child("访达双栏文件模式"),
+                            .id(SharedString::from(format!("pf-up-{pane_id}")))
+                            .size(px(22.0))
+                            .rounded(px(5.0))
+                            .hover(|s| s.bg(p.bg_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(st) = this.pane_finders.get_mut(&pid_up) {
+                                    if st.is_local {
+                                        if let Some(parent) = PathBuf::from(&st.path)
+                                            .parent()
+                                            .map(|p| p.to_string_lossy().into_owned())
+                                        {
+                                            st.path = parent;
+                                        }
+                                    } else {
+                                        let cur = st.path.trim_end_matches('/');
+                                        if let Some((parent, _)) = cur.rsplit_once('/') {
+                                            st.path = if parent.is_empty() {
+                                                "/".to_string()
+                                            } else {
+                                                parent.to_string()
+                                            };
+                                        }
+                                    }
+                                }
+                                this.refresh_pane_finder(tab_idx, &pid_up);
+                                cx.notify();
+                            }))
+                            .child(icon("icons/arrow-up.svg", 12.5, p.text_secondary)),
                     )
+                    .child(icon(
+                        if is_local {
+                            "icons/hard-drive.svg"
+                        } else {
+                            "icons/folder.svg"
+                        },
+                        13.0,
+                        if is_local { p.text_secondary } else { p.accent },
+                    ))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .font_family("Menlo")
                             .text_size(px(11.5))
-                            .text_color(p.text_muted)
-                            .child(format!("· {host_label}")),
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child(path_disp.clone()),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(4.0))
+                    .when(st.loading, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(p.accent)
+                                .child(spinner_char(self.spinner_frame)),
+                        )
+                    })
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(p.text_muted)
-                            .child("左右互拖上传/下载 · 双击远程文件本地编辑"),
+                            .p(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(p.bg_elevated)
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("pf-grid-{pane_id}")))
+                                    .h(px(20.0))
+                                    .px(px(7.0))
+                                    .rounded(px(4.0))
+                                    .bg(if view_mode == FinderViewMode::Grid {
+                                        p.bg_surface
+                                    } else {
+                                        c(0x00000000)
+                                    })
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.5))
+                                    .text_color(if view_mode == FinderViewMode::Grid {
+                                        p.text_primary
+                                    } else {
+                                        p.text_muted
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(st) = this.pane_finders.get_mut(&pid_grid) {
+                                            st.view_mode = FinderViewMode::Grid;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("图标"),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("pf-list-{pane_id}")))
+                                    .h(px(20.0))
+                                    .px(px(7.0))
+                                    .rounded(px(4.0))
+                                    .bg(if view_mode == FinderViewMode::List {
+                                        p.bg_surface
+                                    } else {
+                                        c(0x00000000)
+                                    })
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.5))
+                                    .text_color(if view_mode == FinderViewMode::List {
+                                        p.text_primary
+                                    } else {
+                                        p.text_muted
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(st) = this.pane_finders.get_mut(&pid_list) {
+                                            st.view_mode = FinderViewMode::List;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("列表"),
+                            ),
                     )
                     .child(
                         div()
-                            .id("finder-back-terminal")
-                            .h(px(26.0))
-                            .px(px(10.0))
-                            .rounded(px(6.0))
+                            .id(SharedString::from(format!("pf-ref-{pane_id}")))
+                            .size(px(22.0))
+                            .rounded(px(5.0))
+                            .hover(|s| s.bg(p.bg_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.refresh_pane_finder(tab_idx, &pid_ref);
+                                cx.notify();
+                            }))
+                            .child(icon("icons/refresh-cw.svg", 11.5, p.text_muted)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("pf-back-{pane_id}")))
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(px(5.0))
                             .bg(p.bg_surface)
                             .border_1()
                             .border_color(p.border_subtle)
@@ -8739,328 +9182,118 @@ fn file_cells(
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .text_size(px(11.5))
+                            .gap(px(4.0))
+                            .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_primary)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.finder_mode = false;
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.pane_finders.remove(&pid_back);
                                 this.focus_handle.focus(window, cx);
                                 cx.notify();
                             }))
-                            .child(icon("icons/terminal.svg", 12.0, p.text_primary))
-                            .child("返回终端"),
+                            .child(icon("icons/terminal.svg", 11.0, p.text_primary))
+                            .child("终端"),
                     ),
             );
 
-        // ---- Left Pane: Local Computer ----
-        let mut local_rows = div().flex().flex_col();
-        for (idx, entry) in self.sftp.local.entries.iter().enumerate() {
+        let mut items_container = if view_mode == FinderViewMode::Grid {
+            div()
+                .p(px(16.0))
+                .flex()
+                .flex_wrap()
+                .items_start()
+                .gap(px(12.0))
+        } else {
+            div().flex().flex_col()
+        };
+
+        for (idx, entry) in st.entries.iter().enumerate() {
             let is_dir = entry.is_dir;
             let name = entry.name.clone();
-            let full_path = self.sftp.local.current_path.join(&name);
-            let drag_path = full_path.clone();
-            let drag_name = name.clone();
-            let enter_path = full_path.clone();
-            let upload_path = full_path.clone();
-            let size_label = if is_dir {
-                "—".to_string()
+            let is_sel = selected_name.as_deref() == Some(name.as_str());
+            let full_path = if is_local {
+                PathBuf::from(&base_dir)
+                    .join(&name)
+                    .to_string_lossy()
+                    .into_owned()
             } else {
-                human_size(entry.size)
+                Self::remote_join(&base_dir, &name)
             };
+            let pid_click = pane_id.clone();
+            let pid_ctx = pane_id.clone();
+            let name_click = name.clone();
+            let name_ctx = name.clone();
+            let full_click = full_path.clone();
+            let full_ctx = full_path.clone();
 
-            local_rows = local_rows.child(
+            let mut item_el = if view_mode == FinderViewMode::Grid {
                 div()
-                    .id(SharedString::from(format!("finder-local-row-{idx}")))
-                    .h(px(30.0))
-                    .px(px(12.0))
-                    .border_b_1()
-                    .border_color(p.border_subtle)
-                    .hover(|s| s.bg(p.bg_hover))
+                    .id(SharedString::from(format!("pf-item-{pane_id}-{idx}")))
+                    .w(px(96.0))
+                    .px(px(6.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(if is_sel {
+                        p.accent_soft
+                    } else {
+                        c(0x00000000)
+                    })
+                    .hover(|s| {
+                        s.bg(if is_sel { p.accent_soft } else { p.bg_hover })
+                    })
                     .cursor_pointer()
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .on_drag(
-                        DragLocalFile {
-                            path: drag_path,
-                            name: drag_name,
-                            is_dir,
-                            is_light: p.is_light,
-                        },
-                        |info, _, _, cx| cx.new(|_| info.clone()),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            if ev.click_count >= 2 {
-                                if is_dir {
-                                    this.sftp.local.current_path = enter_path.clone();
-                                    this.sftp.local.entries =
-                                        load_local_entries(&this.sftp.local.current_path);
-                                    cx.notify();
-                                } else {
-                                    this.handle_dropped_paths(vec![upload_path.clone()]);
-                                    cx.notify();
-                                }
-                            }
-                        }),
-                    )
+                    .gap(px(6.0))
+                    .child(Self::render_macos_finder_icon(&name, is_dir, p.is_light))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(icon(
-                                file_icon_for(&name, is_dir, entry.perms.contains('x')),
-                                14.0,
-                                if is_dir { p.accent } else { p.text_secondary },
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_size(px(12.0))
-                                    .text_color(p.text_primary)
-                                    .child(name),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .font_family("Menlo")
+                            .w_full()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(if is_sel { p.accent } else { c(0x00000000) })
+                            .overflow_hidden()
+                            .text_center()
                             .text_size(px(11.0))
-                            .text_color(p.text_muted)
-                            .child(size_label),
-                    ),
-            );
-        }
-
-        let local_pane = div()
-            .id("finder-local-pane")
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .bg(p.bg_base)
-            .border_r_1()
-            .border_color(p.border_subtle)
-            .flex()
-            .flex_col()
-            .on_drag_move(cx.listener(
-                |this, event: &DragMoveEvent<DragRemoteFile>, _, cx| {
-                    if !event.bounds.contains(&event.event.position) {
-                        if this.drop_hover == Some(DropTarget::FinderLocal) {
-                            this.drop_hover = None;
-                            cx.notify();
-                        }
-                        return;
-                    }
-                    this.drop_hover = Some(DropTarget::FinderLocal);
-                    cx.notify();
-                    cx.stop_propagation();
-                },
-            ))
-            .on_drop(cx.listener(|this, drag: &DragRemoteFile, _, cx| {
-                this.drop_hover = None;
-                if drag.is_dir {
-                    this.show_toast("暂不支持整文件夹拖拽下载，请拖单个文件".to_string());
-                } else if let Some(profile) = this.active_ssh_profile() {
-                    let local_target = this.sftp.local.current_path.join(&drag.name);
-                    this.queue_download_with_check(
-                        profile,
-                        drag.remote_path.clone(),
-                        local_target,
-                        drag.name.clone(),
-                    );
-                }
-                cx.notify();
-            }))
-            // Local toolbar
-            .child(
-                div()
-                    .h(px(36.0))
-                    .px(px(12.0))
-                    .bg(p.bg_sidebar)
-                    .border_b_1()
-                    .border_color(p.border_subtle)
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id("finder-local-up")
-                                    .size(px(24.0))
-                                    .rounded(px(5.0))
-                                    .hover(|s| s.bg(p.bg_hover))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(parent) =
-                                            this.sftp.local.current_path.parent().map(|p| p.to_path_buf())
-                                        {
-                                            this.sftp.local.current_path = parent;
-                                            this.sftp.local.entries =
-                                                load_local_entries(&this.sftp.local.current_path);
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(icon("icons/arrow-up.svg", 13.0, p.text_secondary)),
-                            )
-                            .child(icon("icons/hard-drive.svg", 13.0, p.text_muted))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .font_family("Menlo")
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_primary)
-                                    .child(local_path_disp.clone()),
-                            ),
+                            .font_weight(if is_sel {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_sel {
+                                p.on_accent
+                            } else {
+                                p.text_primary
+                            })
+                            .child(name.clone()),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(quick_local_btn("finder-q-home", "主目录", None))
-                            .child(quick_local_btn("finder-q-desk", "桌面", Some("Desktop")))
-                            .child(quick_local_btn("finder-q-dl", "下载", Some("Downloads")))
-                            .child(
-                                div()
-                                    .id("finder-local-refresh")
-                                    .size(px(24.0))
-                                    .rounded(px(5.0))
-                                    .hover(|s| s.bg(p.bg_hover))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.sftp.local.entries =
-                                            load_local_entries(&this.sftp.local.current_path);
-                                        cx.notify();
-                                    }))
-                                    .child(icon("icons/refresh-cw.svg", 12.0, p.text_muted)),
-                            ),
-                    ),
-            )
-            // Scrollable local list
-            .child(
-                div()
-                    .id("finder-local-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(local_rows),
-            )
-            .when(local_drop_active, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .border_2()
-                        .border_color(p.accent)
-                        .bg(p.accent_soft)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .px_3()
-                                .py_1p5()
-                                .rounded_full()
-                                .bg(p.bg_surface)
-                                .border_1()
-                                .border_color(p.accent_border)
-                                .shadow_md()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_primary)
-                                .child(format!("释放下载至 {local_path_disp}")),
-                        ),
-                )
-            });
-
-        // ---- Right Pane: Remote SSH Server ----
-        let mut remote_rows = div().flex().flex_col();
-        for (idx, entry) in self.sftp.entries.iter().enumerate() {
-            let is_dir = entry.is_dir;
-            let name = entry.name.clone();
-            let full_remote = Self::remote_join(&remote_base, &name);
-            let drag_remote = full_remote.clone();
-            let drag_name = name.clone();
-            let open_remote = full_remote.clone();
-            let edit_remote = full_remote.clone();
-            let dl_remote = full_remote.clone();
-            let dl_name = name.clone();
-            let size_label = if is_dir {
-                "—".to_string()
             } else {
-                human_size(entry.size)
-            };
-
-            remote_rows = remote_rows.child(
+                let size_label = if is_dir {
+                    "—".to_string()
+                } else {
+                    human_size(entry.size)
+                };
                 div()
-                    .id(SharedString::from(format!("finder-remote-row-{idx}")))
+                    .id(SharedString::from(format!("pf-item-{pane_id}-{idx}")))
                     .h(px(30.0))
                     .px(px(12.0))
+                    .bg(if is_sel {
+                        p.accent_soft
+                    } else {
+                        c(0x00000000)
+                    })
                     .border_b_1()
                     .border_color(p.border_subtle)
-                    .hover(|s| s.bg(p.bg_hover))
+                    .hover(|s| {
+                        s.bg(if is_sel { p.accent_soft } else { p.bg_hover })
+                    })
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
-                    .on_drag(
-                        DragRemoteFile {
-                            remote_path: drag_remote,
-                            name: drag_name,
-                            is_dir,
-                            is_light: p.is_light,
-                        },
-                        |info, _, _, cx| cx.new(|_| info.clone()),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            if ev.click_count >= 2 {
-                                if is_dir {
-                                    this.sftp.current_path = open_remote.clone();
-                                    this.refresh_sftp();
-                                    cx.notify();
-                                } else if let Some(profile) = this.active_ssh_profile() {
-                                    let (tx, rx) = mpsc::channel();
-                                    this.sftp.edit_rxs.push(rx);
-                                    spawn_sftp_edit_remote(profile, edit_remote.clone(), false, tx);
-                                    this.show_toast(
-                                        "正在拉取远程文件并用本地编辑器打开（保存自动回传）…"
-                                            .to_string(),
-                                    );
-                                    cx.notify();
-                                }
-                            }
-                        }),
-                    )
                     .child(
                         div()
                             .flex_1()
@@ -9081,7 +9314,7 @@ fn file_cells(
                                     .whitespace_nowrap()
                                     .text_size(px(12.0))
                                     .text_color(p.text_primary)
-                                    .child(name),
+                                    .child(name.clone()),
                             ),
                     )
                     .child(
@@ -9105,230 +9338,255 @@ fn file_cells(
                                     .text_size(px(11.0))
                                     .text_color(p.text_muted)
                                     .child(size_label),
-                            )
-                            .when(!is_dir, |el| {
-                                el.child(
-                                    div()
-                                        .id(SharedString::from(format!("finder-dl-btn-{idx}")))
-                                        .p_1()
-                                        .rounded(px(4.0))
-                                        .hover(|s| s.bg(p.bg_elevated))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            if let Some(profile) = this.active_ssh_profile() {
-                                                let local_target =
-                                                    this.sftp.local.current_path.join(&dl_name);
-                                                this.queue_download_with_check(
-                                                    profile,
-                                                    dl_remote.clone(),
-                                                    local_target,
-                                                    dl_name.clone(),
-                                                );
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(icon("icons/download.svg", 12.0, p.text_muted)),
-                                )
-                            }),
-                    ),
-            );
+                            ),
+                    )
+            };
+
+            item_el = if is_local {
+                item_el.on_drag(
+                    DragLocalFile {
+                        path: PathBuf::from(&full_path),
+                        name: name.clone(),
+                        is_dir,
+                        is_light: p.is_light,
+                    },
+                    |info, _, _, cx| cx.new(|_| info.clone()),
+                )
+            } else {
+                item_el.on_drag(
+                    DragRemoteFile {
+                        remote_path: full_path.clone(),
+                        name: name.clone(),
+                        is_dir,
+                        is_light: p.is_light,
+                    },
+                    |info, _, _, cx| cx.new(|_| info.clone()),
+                )
+            };
+
+            item_el = item_el
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(st) = this.pane_finders.get_mut(&pid_click) {
+                            st.selected_name = Some(name_click.clone());
+                        }
+                        if ev.click_count >= 2 {
+                            if is_dir {
+                                if let Some(st) = this.pane_finders.get_mut(&pid_click) {
+                                    st.path = full_click.clone();
+                                    st.selected_name = None;
+                                }
+                                this.refresh_pane_finder(tab_idx, &pid_click);
+                            } else if is_local {
+                                #[cfg(target_os = "macos")]
+                                let _ = std::process::Command::new("open").arg(&full_click).spawn();
+                            } else if let Some(pane) =
+                                this.tabs.get(tab_idx).and_then(|g| g.root.find(&pid_click))
+                            {
+                                let mut prof = pane.profile.clone();
+                                if let Some(pwd) = &pane.learned_password {
+                                    prof.password = Some(pwd.clone());
+                                }
+                                let (tx, rx) = mpsc::channel();
+                                this.sftp.edit_rxs.push(rx);
+                                spawn_sftp_edit_remote(prof, full_click.clone(), false, tx);
+                                this.show_toast(
+                                    "正在拉取远程文件并用本地编辑器打开（保存自动回传）…"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(st) = this.pane_finders.get_mut(&pid_ctx) {
+                            st.selected_name = Some(name_ctx.clone());
+                        }
+                        this.context_menu = Some(ContextMenuState {
+                            target: ContextTarget::FinderFile {
+                                pane_id: pid_ctx.clone(),
+                                name: name_ctx.clone(),
+                                full_path: full_ctx.clone(),
+                                is_dir,
+                                is_local,
+                            },
+                            x: ev.position.x,
+                            y: ev.position.y,
+                        });
+                        cx.notify();
+                    }),
+                );
+
+            items_container = items_container.child(item_el);
         }
 
-        let remote_pane = div()
-            .id("finder-remote-pane")
+        let pid_drop_local = pane_id.clone();
+        let pid_drop_ext = pane_id.clone();
+        let pid_drop_remote = pane_id.clone();
+
+        div()
+            .id(SharedString::from(format!("pf-root-{pane_id}")))
             .relative()
             .flex_1()
-            .min_w_0()
-            .h_full()
+            .min_h_0()
+            .w_full()
             .bg(p.bg_base)
             .flex()
             .flex_col()
-            .on_drag_move(cx.listener(
-                |this, event: &DragMoveEvent<DragLocalFile>, _, cx| {
-                    if !event.bounds.contains(&event.event.position) {
-                        if this.drop_hover == Some(DropTarget::FinderRemote) {
-                            this.drop_hover = None;
-                            this.drop_cursor_pos = None;
-                            cx.notify();
+            .overflow_hidden()
+            .when(!is_local, |el| {
+                el.on_drag_move(cx.listener(
+                    move |this, event: &DragMoveEvent<DragLocalFile>, _, cx| {
+                        if !event.bounds.contains(&event.event.position) {
+                            if this.drop_hover == Some(DropTarget::FinderRemote) {
+                                this.drop_hover = None;
+                                this.drop_cursor_pos = None;
+                                cx.notify();
+                            }
+                            return;
                         }
-                        return;
-                    }
-                    let local = point(
-                        event.event.position.x - event.bounds.origin.x,
-                        event.event.position.y - event.bounds.origin.y,
-                    );
-                    this.drop_hover = Some(DropTarget::FinderRemote);
-                    this.drop_cursor_pos = Some(local);
+                        let local = point(
+                            event.event.position.x - event.bounds.origin.x,
+                            event.event.position.y - event.bounds.origin.y,
+                        );
+                        this.drop_hover = Some(DropTarget::FinderRemote);
+                        this.drop_cursor_pos = Some(local);
+                        cx.notify();
+                        cx.stop_propagation();
+                    },
+                ))
+                .on_drop(cx.listener(move |this, drag: &DragLocalFile, _, cx| {
+                    let pos = this.drop_cursor_pos.take();
+                    this.drop_hover = None;
+                    this.portal_burst = Some((DropTarget::FinderRemote, pos, Instant::now()));
+                    this.upload_into_pane_finder(tab_idx, &pid_drop_local, vec![drag.path.clone()]);
                     cx.notify();
-                    cx.stop_propagation();
-                },
-            ))
-            .on_drop(cx.listener(|this, drag: &DragLocalFile, _, cx| {
-                let pos = this.drop_cursor_pos.take();
-                this.drop_hover = None;
-                this.portal_burst = Some((DropTarget::FinderRemote, pos, Instant::now()));
-                this.handle_dropped_paths(vec![drag.path.clone()]);
-                cx.notify();
-            }))
-            .on_drag_move(cx.listener(
-                |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
-                    if !event.bounds.contains(&event.event.position) {
-                        if this.drop_hover == Some(DropTarget::FinderRemote) {
-                            this.drop_hover = None;
-                            this.drop_cursor_pos = None;
-                            cx.notify();
+                }))
+                .on_drag_move(cx.listener(
+                    move |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                        if !event.bounds.contains(&event.event.position) {
+                            if this.drop_hover == Some(DropTarget::FinderRemote) {
+                                this.drop_hover = None;
+                                this.drop_cursor_pos = None;
+                                cx.notify();
+                            }
+                            return;
                         }
-                        return;
-                    }
-                    let local = point(
-                        event.event.position.x - event.bounds.origin.x,
-                        event.event.position.y - event.bounds.origin.y,
-                    );
-                    this.drop_hover = Some(DropTarget::FinderRemote);
-                    this.drop_cursor_pos = Some(local);
+                        let local = point(
+                            event.event.position.x - event.bounds.origin.x,
+                            event.event.position.y - event.bounds.origin.y,
+                        );
+                        this.drop_hover = Some(DropTarget::FinderRemote);
+                        this.drop_cursor_pos = Some(local);
+                        cx.notify();
+                        cx.stop_propagation();
+                    },
+                ))
+                .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                    let pos = this.drop_cursor_pos.take();
+                    this.drop_hover = None;
+                    this.portal_burst = Some((DropTarget::FinderRemote, pos, Instant::now()));
+                    this.upload_into_pane_finder(tab_idx, &pid_drop_ext, paths.paths().to_vec());
                     cx.notify();
-                    cx.stop_propagation();
-                },
-            ))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                let pos = this.drop_cursor_pos.take();
-                this.drop_hover = None;
-                this.portal_burst = Some((DropTarget::FinderRemote, pos, Instant::now()));
-                this.handle_dropped_paths(paths.paths().to_vec());
-                cx.notify();
-            }))
-            // Remote toolbar
+                }))
+            })
+            .when(is_local, |el| {
+                el.on_drag_move(cx.listener(
+                    move |this, event: &DragMoveEvent<DragRemoteFile>, _, cx| {
+                        if !event.bounds.contains(&event.event.position) {
+                            if this.drop_hover == Some(DropTarget::FinderLocal) {
+                                this.drop_hover = None;
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        this.drop_hover = Some(DropTarget::FinderLocal);
+                        cx.notify();
+                        cx.stop_propagation();
+                    },
+                ))
+                .on_drop(cx.listener(move |this, drag: &DragRemoteFile, _, cx| {
+                    this.drop_hover = None;
+                    if drag.is_dir {
+                        this.show_toast("暂不支持整文件夹拖拽下载，请拖单个文件".to_string());
+                    } else if let Some(dest_dir) =
+                        this.pane_finders.get(&pid_drop_remote).map(|s| s.path.clone())
+                    {
+                        let mut ssh_panes = Vec::new();
+                        if let Some(g) = this.tabs.get(tab_idx) {
+                            g.root.collect_ssh_panes(&mut ssh_panes);
+                        }
+                        if let Some((_, prof)) = ssh_panes.into_iter().next() {
+                            let local_target = PathBuf::from(dest_dir).join(&drag.name);
+                            this.queue_download_with_check(
+                                prof,
+                                drag.remote_path.clone(),
+                                local_target,
+                                drag.name.clone(),
+                            );
+                        }
+                    }
+                    cx.notify();
+                }))
+            })
+            .child(toolbar)
             .child(
                 div()
-                    .h(px(36.0))
-                    .px(px(12.0))
-                    .bg(p.bg_sidebar)
-                    .border_b_1()
-                    .border_color(p.border_subtle)
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id("finder-remote-up")
-                                    .size(px(24.0))
-                                    .rounded(px(5.0))
-                                    .hover(|s| s.bg(p.bg_hover))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let cur = this.sftp.current_path.trim_end_matches('/');
-                                        if let Some((parent, _)) = cur.rsplit_once('/') {
-                                            this.sftp.current_path = if parent.is_empty() {
-                                                "/".to_string()
-                                            } else {
-                                                parent.to_string()
-                                            };
-                                            this.refresh_sftp();
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(icon("icons/arrow-up.svg", 13.0, p.text_secondary)),
-                            )
-                            .child(icon("icons/folder.svg", 13.0, p.accent))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .font_family("Menlo")
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_primary)
-                                    .child(remote_path_disp.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .when(self.sftp.loading, |el| {
-                                el.child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(p.accent)
-                                        .child(spinner_char(self.spinner_frame)),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id("finder-remote-refresh")
-                                    .size(px(24.0))
-                                    .rounded(px(5.0))
-                                    .hover(|s| s.bg(p.bg_hover))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_sftp();
-                                        cx.notify();
-                                    }))
-                                    .child(icon("icons/refresh-cw.svg", 12.0, p.text_muted)),
-                            ),
-                    ),
-            )
-            // Scrollable remote list
-            .child(
-                div()
-                    .id("finder-remote-scroll")
+                    .id(SharedString::from(format!("pf-scroll-{pane_id}")))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(remote_rows),
+                    .child(items_container),
             )
-            .when(remote_drop_active || remote_burst.is_some(), |el| {
-                let (pos, burst) = if remote_drop_active {
+            .when(!is_local && (drop_active || burst_here.is_some()), |el| {
+                let (pos, burst) = if drop_active {
                     (self.drop_cursor_pos, None)
                 } else {
-                    let (bp, prog) = remote_burst.unwrap();
+                    let (bp, prog) = burst_here.unwrap();
                     (bp, Some(prog))
                 };
                 el.child(self.render_drop_overlay(
-                    "finder-remote-drop",
-                    remote_path_disp,
+                    "pf-remote-drop",
+                    path_disp.clone(),
                     pos,
                     burst,
                     p,
                 ))
-            });
-
-        div()
-            .flex_1()
-            .w_full()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(header)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .overflow_hidden()
-                    .child(local_pane)
-                    .child(remote_pane),
-            )
+            })
+            .when(is_local && drop_active, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .border_2()
+                        .border_color(p.accent)
+                        .bg(p.accent_soft)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px_3()
+                                .py_1p5()
+                                .rounded_full()
+                                .bg(p.bg_surface)
+                                .border_1()
+                                .border_color(p.accent_border)
+                                .shadow_md()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child(format!("释放下载至 {path_disp}")),
+                        ),
+                )
+            })
+            .into_any_element()
     }
 
     /// Same-name file overwrite confirmation modal (Overwrite / Keep Both / Cancel).
@@ -12114,7 +12372,7 @@ fn file_cells(
                     .clone()
                     .filter(|(id, _)| id == &pane.id);
                 let pane_id_swap = pane_id.clone();
-                let pane_id_swap_drop = pane_id.clone();
+                let _pane_id_swap_drop = pane_id.clone();
                 let pane_id_tab_move = pane_id.clone();
                 let pane_id_tab_drop = pane_id.clone();
                 let pane_id_drag = pane_id.clone();
@@ -12235,6 +12493,11 @@ fn file_cells(
                             }
                         }),
                     )
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        // Prevent macOS transparent titlebar from treating a tab
+                        // drag as a window-move drag!
+                        window.prevent_default();
+                    })
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -12424,11 +12687,9 @@ fn file_cells(
                         this.handle_dropped_paths(vec![drag.path.clone()]);
                         cx.notify();
                     }))
-                    // Drag a pane by its title bar to re-dock or swap:
-                    // - Closest outer edge (35% band): re-dock Left/Right/Top/Bottom
-                    //   (flips horizontal <-> vertical cleanly; in a 2-pane split,
-                    //   dragging even onto the pane's own edge re-docks against its sibling!)
-                    // - Center: swap positions with the target pane
+                    // Drag a pane by its title bar for LIVE real-time reflow:
+                    // immediately rearranges the layout as you cross edges or center,
+                    // and dragging back snaps it smoothly back into place!
                     .on_drag_move(cx.listener(
                         move |this, ev: &DragMoveEvent<DragPane>, _, cx| {
                             if this.any_overlay_open() {
@@ -12438,14 +12699,6 @@ fn file_cells(
                             let b = ev.bounds;
                             let pos = ev.event.position;
                             if !b.contains(&pos) {
-                                if this
-                                    .pane_drop_target
-                                    .as_ref()
-                                    .is_some_and(|(id, _)| id == &pane_id_swap)
-                                {
-                                    this.pane_drop_target = None;
-                                    cx.notify();
-                                }
                                 return;
                             }
                             let drag = ev.drag(cx);
@@ -12453,14 +12706,12 @@ fn file_cells(
                             let h = f32::from(b.size.height).max(1.0);
                             let fx = ((f32::from(pos.x) - f32::from(b.origin.x)) / w).clamp(0.0, 1.0);
                             let fy = ((f32::from(pos.y) - f32::from(b.origin.y)) / h).clamp(0.0, 1.0);
-                            // Closest-edge selection so wide horizontal panes never let
-                            // Top/Bottom steal Left/Right drops.
                             let dl = fx;
                             let dr = 1.0 - fx;
                             let dt = fy;
                             let db = 1.0 - fy;
                             let min_d = dl.min(dr).min(dt).min(db);
-                            let zone = if min_d > 0.34 {
+                            let zone = if min_d > 0.30 {
                                 DropZone::Center
                             } else if (min_d - dl).abs() < 1e-4 {
                                 DropZone::Left
@@ -12472,103 +12723,85 @@ fn file_cells(
                                 DropZone::Bottom
                             };
 
-                            if drag.pane_id == pane_id_swap {
-                                // On the pane's own surface: ignore Center, but allow
-                                // Left/Right/Top/Bottom edge drops when there are 2 panes
-                                // so dragging a bottom pane to the right edge immediately
-                                // flips Top/Bottom into Left/Right.
+                            let effective_target = if drag.pane_id == pane_id_swap {
                                 let pane_count = this
                                     .tabs
                                     .get(tab_idx)
                                     .map(|g| g.root.count())
                                     .unwrap_or(0);
                                 if pane_count != 2 || zone == DropZone::Center {
-                                    if this.pane_drop_target.is_some() {
-                                        this.pane_drop_target = None;
-                                        cx.notify();
-                                    }
                                     return;
                                 }
-                            }
+                                match this
+                                    .tabs
+                                    .get(tab_idx)
+                                    .and_then(|g| g.root.other_id(&drag.pane_id))
+                                {
+                                    Some(sib) => sib,
+                                    None => return,
+                                }
+                            } else {
+                                pane_id_swap.clone()
+                            };
 
-                            let next = Some((pane_id_swap.clone(), zone));
-                            if this.pane_drop_target != next {
-                                this.pane_drop_target = next;
-                                cx.notify();
+                            let action_key = (effective_target.clone(), zone);
+                            if this.pane_drag_last_move.as_ref() == Some(&action_key) {
+                                cx.stop_propagation();
+                                return;
                             }
+                            this.pane_drag_last_move = Some(action_key);
+                            this.pane_drop_target = None;
+
+                            match zone {
+                                DropZone::Center => {
+                                    if drag.pane_id != effective_target {
+                                        this.swap_panes(tab_idx, &drag.pane_id, &effective_target);
+                                    }
+                                }
+                                DropZone::Left => {
+                                    this.move_pane_to_edge(
+                                        tab_idx,
+                                        &drag.pane_id,
+                                        &effective_target,
+                                        SplitDir::Horizontal,
+                                        true,
+                                    );
+                                }
+                                DropZone::Right => {
+                                    this.move_pane_to_edge(
+                                        tab_idx,
+                                        &drag.pane_id,
+                                        &effective_target,
+                                        SplitDir::Horizontal,
+                                        false,
+                                    );
+                                }
+                                DropZone::Top => {
+                                    this.move_pane_to_edge(
+                                        tab_idx,
+                                        &drag.pane_id,
+                                        &effective_target,
+                                        SplitDir::Vertical,
+                                        true,
+                                    );
+                                }
+                                DropZone::Bottom => {
+                                    this.move_pane_to_edge(
+                                        tab_idx,
+                                        &drag.pane_id,
+                                        &effective_target,
+                                        SplitDir::Vertical,
+                                        false,
+                                    );
+                                }
+                            }
+                            cx.notify();
                             cx.stop_propagation();
                         },
                     ))
-                    .on_drop(cx.listener(move |this, drag: &DragPane, _, cx| {
-                        if this.any_overlay_open() {
-                            return;
-                        }
-                        let target = this.pane_drop_target.take();
-                        let Some((target_id, zone)) = target.filter(|(id, _)| id == &pane_id_swap_drop)
-                        else {
-                            cx.notify();
-                            return;
-                        };
-                        // If dropped on an edge of the pane itself in a 2-pane split,
-                        // resolve the sibling pane as the re-dock anchor.
-                        let effective_target = if drag.pane_id == target_id {
-                            match this
-                                .tabs
-                                .get(tab_idx)
-                                .and_then(|g| g.root.other_id(&drag.pane_id))
-                            {
-                                Some(sibling) => sibling,
-                                None => {
-                                    cx.notify();
-                                    return;
-                                }
-                            }
-                        } else {
-                            target_id
-                        };
-                        match zone {
-                            DropZone::Center => {
-                                if drag.pane_id != effective_target {
-                                    this.swap_panes(tab_idx, &drag.pane_id, &effective_target);
-                                }
-                            }
-                            DropZone::Left => {
-                                this.move_pane_to_edge(
-                                    tab_idx,
-                                    &drag.pane_id,
-                                    &effective_target,
-                                    SplitDir::Horizontal,
-                                    true,
-                                );
-                            }
-                            DropZone::Right => {
-                                this.move_pane_to_edge(
-                                    tab_idx,
-                                    &drag.pane_id,
-                                    &effective_target,
-                                    SplitDir::Horizontal,
-                                    false,
-                                );
-                            }
-                            DropZone::Top => {
-                                this.move_pane_to_edge(
-                                    tab_idx,
-                                    &drag.pane_id,
-                                    &effective_target,
-                                    SplitDir::Vertical,
-                                    true,
-                                );
-                            }
-                            DropZone::Bottom => {
-                                this.move_pane_to_edge(
-                                    tab_idx,
-                                    &drag.pane_id,
-                                    &effective_target,
-                                    SplitDir::Vertical,
-                                    false,
-                                );
-                            }
-                        }
+                    .on_drop(cx.listener(move |this, _drag: &DragPane, _, cx| {
+                        this.pane_drop_target = None;
+                        this.pane_drag_last_move = None;
                         cx.notify();
                     }))
                     // Drag a tab onto a pane to split it: the hovered
@@ -12744,16 +12977,21 @@ fn file_cells(
                         ))
                     })
                     .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .relative()
-                            .overflow_hidden()
-                            .child(canvas)
-                            .when(is_active_pane && self.term_search_open, |el| {
-                                el.child(self.render_term_search_bar(p, cx))
-                            }),
+                        if self.pane_finders.contains_key(&pane.id) {
+                            self.render_pane_finder(pane, tab_idx, p, cx)
+                        } else {
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .relative()
+                                .overflow_hidden()
+                                .child(canvas)
+                                .when(is_active_pane && self.term_search_open, |el| {
+                                    el.child(self.render_term_search_bar(p, cx))
+                                })
+                                .into_any_element()
+                        },
                     )
                     .when(connecting, |el| {
                         let frame = self.spinner_frame;
@@ -13857,7 +14095,7 @@ fn file_cells(
                                 "访达文件模式",
                                 false,
                                 Box::new(move |this, window, cx| {
-                                    this.enter_finder_mode();
+                                    this.enter_pane_finder(t_idx, &pid);
                                     this.focus_handle.focus(window, cx);
                                 }),
                             ));
@@ -13954,6 +14192,150 @@ fn file_cells(
                 }
                 box_el
             }
+            ContextTarget::FinderFile {
+                pane_id,
+                name,
+                full_path,
+                is_dir,
+                is_local,
+            } => {
+                let mut box_el = div().flex().flex_col().gap(px(2.0));
+                let pid = pane_id.clone();
+                let fname = name.clone();
+                let fpath = full_path.clone();
+                let is_dir = *is_dir;
+                let is_local = *is_local;
+
+                if is_dir {
+                    let pid_open = pid.clone();
+                    let fpath_open = fpath.clone();
+                    box_el = box_el.child(menu_item(
+                        "ctx-ff-open-dir",
+                        "icons/folder-open.svg",
+                        "打开文件夹",
+                        false,
+                        Box::new(move |this, _, _| {
+                            let tab_idx = this.active_tab;
+                            if let Some(st) = this.pane_finders.get_mut(&pid_open) {
+                                st.path = fpath_open.clone();
+                                st.selected_name = None;
+                            }
+                            this.refresh_pane_finder(tab_idx, &pid_open);
+                        }),
+                    ));
+                } else if is_local {
+                    let fpath_open = fpath.clone();
+                    box_el = box_el.child(menu_item(
+                        "ctx-ff-open-local",
+                        "icons/file.svg",
+                        "用默认应用打开",
+                        false,
+                        Box::new(move |_, _, _| {
+                            #[cfg(target_os = "macos")]
+                            let _ = std::process::Command::new("open").arg(&fpath_open).spawn();
+                        }),
+                    ));
+                    let fpath_reveal = fpath.clone();
+                    box_el = box_el.child(menu_item(
+                        "ctx-ff-reveal",
+                        "icons/folder.svg",
+                        "在系统访达中显示",
+                        false,
+                        Box::new(move |_, _, _| {
+                            #[cfg(target_os = "macos")]
+                            let _ = std::process::Command::new("open")
+                                .args(["-R", &fpath_reveal])
+                                .spawn();
+                        }),
+                    ));
+                } else {
+                    let pid_edit = pid.clone();
+                    let fpath_edit = fpath.clone();
+                    box_el = box_el.child(menu_item(
+                        "ctx-ff-edit",
+                        "icons/pencil.svg",
+                        "本地编辑器打开（自动回传）",
+                        false,
+                        Box::new(move |this, _, _| {
+                            let tab_idx = this.active_tab;
+                            if let Some(pane) =
+                                this.tabs.get(tab_idx).and_then(|g| g.root.find(&pid_edit))
+                            {
+                                let mut prof = pane.profile.clone();
+                                if let Some(pwd) = &pane.learned_password {
+                                    prof.password = Some(pwd.clone());
+                                }
+                                let (tx, rx) = mpsc::channel();
+                                this.sftp.edit_rxs.push(rx);
+                                spawn_sftp_edit_remote(prof, fpath_edit.clone(), false, tx);
+                                this.show_toast("正在拉取远程文件并用本地编辑器打开…".to_string());
+                            }
+                        }),
+                    ));
+                    let pid_dl = pid.clone();
+                    let fpath_dl = fpath.clone();
+                    let fname_dl = fname.clone();
+                    box_el = box_el.child(menu_item(
+                        "ctx-ff-download",
+                        "icons/download.svg",
+                        "下载到本地",
+                        false,
+                        Box::new(move |this, _, _| {
+                            let tab_idx = this.active_tab;
+                            if let Some(pane) =
+                                this.tabs.get(tab_idx).and_then(|g| g.root.find(&pid_dl))
+                            {
+                                let mut prof = pane.profile.clone();
+                                if let Some(pwd) = &pane.learned_password {
+                                    prof.password = Some(pwd.clone());
+                                }
+                                let dir = resolve_download_dir(&this.download_dir)
+                                    .unwrap_or_else(|| {
+                                        dirs::download_dir().unwrap_or_else(|| PathBuf::from("."))
+                                    });
+                                let local_target = dir.join(&fname_dl);
+                                this.queue_download_with_check(
+                                    prof,
+                                    fpath_dl.clone(),
+                                    local_target,
+                                    fname_dl.clone(),
+                                );
+                            }
+                        }),
+                    ));
+                }
+
+                let fpath_cp = fpath.clone();
+                box_el = box_el.child(menu_item(
+                    "ctx-ff-copy-path",
+                    "icons/file.svg",
+                    "复制路径",
+                    false,
+                    Box::new(move |this, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(fpath_cp.clone()));
+                        this.show_toast("已复制路径".to_string());
+                    }),
+                ));
+
+                if !is_local {
+                    let fpath_del = fpath.clone();
+                    let fname_del = fname.clone();
+                    box_el = box_el.child(menu_item(
+                        "ctx-ff-delete",
+                        "icons/trash-2.svg",
+                        "删除",
+                        true,
+                        Box::new(move |this, _, _| {
+                            this.sftp.confirm_delete = Some(PendingDelete {
+                                path: fpath_del.clone(),
+                                name: fname_del.clone(),
+                                is_dir,
+                            });
+                        }),
+                    ));
+                }
+                box_el
+            }
         };
 
         let (est_w, est_h): (f32, f32) = match &menu.target {
@@ -13961,6 +14343,7 @@ fn file_cells(
             ContextTarget::Group(_) => (168.0, 140.0),
             ContextTarget::SidebarBlank => (168.0, 110.0),
             ContextTarget::Tab(_) => (168.0, 130.0),
+            ContextTarget::FinderFile { .. } => (210.0, 150.0),
             ContextTarget::TerminalPane {
                 has_selection,
                 clicked_url,
@@ -14523,6 +14906,11 @@ impl Render for WeShellApp {
                         }
                         cx.notify();
                     }))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        // Prevent macOS transparent titlebar from treating a tab
+                        // drag as a window-move drag!
+                        window.prevent_default();
+                    })
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -14772,11 +15160,18 @@ impl Render for WeShellApp {
             .child(tab_strip)
             .child(right_toolbar);
 
-        // Main center area (Welcome OR Dual-Pane Finder Mode OR Split Terminal Panes)
+        // Main center area (Welcome OR Split Terminal / Per-Pane Finder Panes)
         let main_area = if let Some(group) = self.tabs.get(self.active_tab) {
             let pane_count = group.root.count();
             let multi_pane = pane_count > 1;
-            let show_finder = self.finder_mode && self.active_ssh_profile().is_some();
+            let panes_tree = self.render_pane_node(
+                &group.root,
+                self.active_tab,
+                &group.active_pane_id,
+                multi_pane,
+                p,
+                cx,
+            );
 
             let mut col = div()
                 .flex_1()
@@ -14784,117 +15179,19 @@ impl Render for WeShellApp {
                 .flex()
                 .flex_col()
                 .overflow_hidden();
-            if self.monitor.open && !show_finder && !multi_pane {
+            if self.monitor.open && !multi_pane {
                 col = col.child(self.render_monitor_bar(p));
             }
-            if show_finder {
-                col = col.child(self.render_finder_workspace(p, cx));
-            } else {
-                let panes_tree = self.render_pane_node(
-                    &group.root,
-                    self.active_tab,
-                    &group.active_pane_id,
-                    multi_pane,
-                    p,
-                    cx,
-                );
-                // Full-workspace 1:1 preview when dragging a pane edge in a 2-pane split
-                // (e.g. Left|Right -> full-width Top/Bottom, or Top/Bottom -> full-height Left|Right).
-                let full_split_preview = if pane_count == 2 {
-                    self.pane_drop_target
-                        .as_ref()
-                        .map(|(_, zone)| *zone)
-                        .filter(|z| *z != DropZone::Center)
-                } else {
-                    None
-                };
-                col = col.child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .w_full()
-                        .min_h_0()
-                        .flex()
-                        .overflow_hidden()
-                        .child(panes_tree)
-                        .when_some(full_split_preview, |el, zone| {
-                            let (label, region) = match zone {
-                                DropZone::Left => (
-                                    "松手改为左右分屏（左）",
-                                    div()
-                                        .absolute()
-                                        .left_0()
-                                        .top_0()
-                                        .bottom_0()
-                                        .w(gpui::relative(0.5))
-                                        .bg(p.accent_soft)
-                                        .border_r_2()
-                                        .border_color(p.accent),
-                                ),
-                                DropZone::Right => (
-                                    "松手改为左右分屏（右）",
-                                    div()
-                                        .absolute()
-                                        .right_0()
-                                        .top_0()
-                                        .bottom_0()
-                                        .w(gpui::relative(0.5))
-                                        .bg(p.accent_soft)
-                                        .border_l_2()
-                                        .border_color(p.accent),
-                                ),
-                                DropZone::Top => (
-                                    "松手改为上下分屏（上）",
-                                    div()
-                                        .absolute()
-                                        .top_0()
-                                        .left_0()
-                                        .right_0()
-                                        .h(gpui::relative(0.5))
-                                        .bg(p.accent_soft)
-                                        .border_b_2()
-                                        .border_color(p.accent),
-                                ),
-                                _ => (
-                                    "松手改为上下分屏（下）",
-                                    div()
-                                        .absolute()
-                                        .bottom_0()
-                                        .left_0()
-                                        .right_0()
-                                        .h(gpui::relative(0.5))
-                                        .bg(p.accent_soft)
-                                        .border_t_2()
-                                        .border_color(p.accent),
-                                ),
-                            };
-                            el.child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(region)
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .px_3()
-                                            .py_1p5()
-                                            .rounded(px(8.0))
-                                            .bg(p.bg_surface)
-                                            .border_1()
-                                            .border_color(p.accent_border)
-                                            .shadow_md()
-                                            .text_size(px(12.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.text_primary)
-                                            .child(label),
-                                    ),
-                            )
-                        }),
-                );
-            }
+            col = col.child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .flex()
+                    .overflow_hidden()
+                    .child(panes_tree),
+            );
             if self.compose_open {
                 let split_cnt = group.root.connected_count();
                 let all_cnt: usize = self.tabs.iter().map(|g| g.root.connected_count()).sum();
