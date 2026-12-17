@@ -8687,23 +8687,29 @@ fn file_cells(
             "Courier New",
         ];
         let font_family_row = div()
+            .p(px(3.0))
+            .rounded(px(8.0))
+            .bg(p.bg_base)
+            .border_1()
+            .border_color(p.border_subtle)
             .flex()
             .flex_wrap()
-            .gap(px(6.0))
+            .gap(px(3.0))
             .children(font_families.iter().map(|&fam| {
                 let active = self.font_family == fam;
                 let fam_owned = fam.to_string();
                 div()
                     .id(SharedString::from(format!("ff-{fam}")))
                     .h(px(26.0))
-                    .px(px(9.0))
+                    .px(px(10.0))
                     .rounded(px(6.0))
-                    .bg(if active { p.accent } else { p.bg_elevated })
+                    .bg(if active { p.bg_surface } else { c(0x00000000) })
                     .border_1()
-                    .border_color(if active { p.accent } else { p.border_subtle })
+                    .border_color(if active { p.accent_border } else { c(0x00000000) })
+                    .when(active, |el| el.shadow_sm())
                     .hover(|s| {
                         s.bg(if active {
-                            p.accent
+                            p.bg_surface
                         } else {
                             p.bg_hover
                         })
@@ -8718,7 +8724,7 @@ fn file_cells(
                     } else {
                         FontWeight::NORMAL
                     })
-                    .text_color(if active { p.on_accent } else { p.text_primary })
+                    .text_color(if active { p.accent } else { p.text_secondary })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.font_family = fam_owned.clone();
                         this.save_prefs();
@@ -9776,7 +9782,8 @@ fn file_cells(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(18.0))
+                    .gap(px(16.0))
+                    .child(terminal_preview)
                     .child(group(
                         Some("字体与光标"),
                         div()
@@ -9978,6 +9985,16 @@ fn file_cells(
                             }
                             let enabled = item.enabled;
                             let label = item.action.label();
+                            let item_icon = match item.action {
+                                ContextMenuAction::Copy => "icons/file.svg",
+                                ContextMenuAction::Paste => "icons/terminal.svg",
+                                ContextMenuAction::OpenUrl => "icons/info.svg",
+                                ContextMenuAction::SelectAll => "icons/search.svg",
+                                ContextMenuAction::ClearScreen => "icons/refresh-cw.svg",
+                                ContextMenuAction::SplitRight => "icons/columns-2.svg",
+                                ContextMenuAction::SplitDown => "icons/panel-left.svg",
+                                ContextMenuAction::ClosePane => "icons/x.svg",
+                            };
                             menu_rows = menu_rows.child(
                                 div()
                                     .px(px(14.0))
@@ -9988,13 +10005,43 @@ fn file_cells(
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_size(px(12.5))
-                                            .text_color(if enabled {
-                                                p.text_primary
-                                            } else {
-                                                p.text_muted
-                                            })
-                                            .child(label),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .w(px(18.0))
+                                                    .h(px(18.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(p.bg_base)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.text_muted)
+                                                    .child(format!("{}", idx + 1)),
+                                            )
+                                            .child(icon(
+                                                item_icon,
+                                                13.5,
+                                                if enabled { p.accent } else { p.text_muted },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(if enabled {
+                                                        FontWeight::MEDIUM
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if enabled {
+                                                        p.text_primary
+                                                    } else {
+                                                        p.text_muted
+                                                    })
+                                                    .child(label),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -10166,7 +10213,6 @@ fn file_cells(
                         );
                         group(Some("右键菜单自定义与排序"), menu_rows.into_any_element(), None)
                     })
-                    .child(terminal_preview)
                     .into_any_element()
             }
             SettingsSection::FileManager => div()
@@ -10368,39 +10414,63 @@ fn file_cells(
         // sheet-style circular close button centred on the title
         // row and flush with the cards' right edge. No subtitle
         // restating the section name.
-        let close_bg = if p.is_light { c(0xdadde2ff) } else { p.bg_elevated };
+        let section_subtitle = match self.settings_section {
+            SettingsSection::General => "隐私显示、会话日志与主机安全校验",
+            SettingsSection::Appearance => "选择界面与终端一体配色方案",
+            SettingsSection::Terminal => "字体、光标、鼠标剪贴板与右键菜单排序",
+            SettingsSection::FileManager => "远程 SFTP 与本地文件抽屉布局",
+            SettingsSection::Transfer => "默认下载目录与传输记录管理",
+            SettingsSection::About => "版本信息与自动更新检查",
+        };
+        let close_bg = if p.is_light { c(0xe8eaeeff) } else { p.bg_elevated };
         let close_bg_hover = if p.is_light {
-            c(0xc6c9d0ff)
+            c(0xd5d8dfff)
         } else {
             p.bg_active
         };
         let content = div()
             .flex_1()
             .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .bg(content_bg)
-            .rounded_tr(px(13.0))
-            .rounded_br(px(13.0))
+            .rounded_tr(px(14.0))
+            .rounded_br(px(14.0))
             .flex()
             .flex_col()
             .child(
                 div()
-                    .pt(px(24.0))
-                    .px(px(28.0))
-                    .h(px(54.0))
+                    .flex_shrink_0()
+                    .px(px(26.0))
+                    .py(px(16.0))
+                    .border_b_1()
+                    .border_color(p.border_subtle)
                     .flex()
                     .items_center()
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(20.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child(section_title),
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(18.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(section_title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_muted)
+                                    .child(section_subtitle),
+                            ),
                     )
                     .child(
                         div()
                             .id("settings-close")
-                            .size(px(24.0))
+                            .size(px(26.0))
                             .rounded_full()
                             .bg(close_bg)
                             .flex()
@@ -10413,11 +10483,20 @@ fn file_cells(
                                 this.close_settings();
                                 cx.notify();
                             }))
-                            .child(icon("icons/x.svg", 11.0, p.text_secondary)),
+                            .child(icon("icons/x.svg", 11.5, p.text_secondary)),
                     ),
             )
-            .child(div().h(px(20.0)))
-            .child(div().px(px(28.0)).child(content_body));
+            .child(
+                div()
+                    .id("settings-content-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(26.0))
+                    .pt(px(18.0))
+                    .pb(px(28.0))
+                    .child(content_body),
+            );
 
         swallow_mouse_events(
             div()
@@ -10442,8 +10521,8 @@ fn file_cells(
             swallow_mouse_events(
                 div()
                     .id("settings-sheet")
-                    .w(px(800.0))
-                    .h(px(500.0))
+                    .w(px(840.0))
+                    .h(px(580.0))
                     .rounded(px(14.0))
                     .bg(content_bg)
                     .border_1()
