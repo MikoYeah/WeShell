@@ -115,6 +115,18 @@ pub struct RenderRow {
     pub runs: Vec<RenderRun>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TermSearchMatch {
+    /// Grid line index in alacritty_terminal coordinates:
+    /// `-(history_size as i32) .. (rows as i32)`.
+    /// Visible screen row = `line + display_offset as i32`.
+    pub line: i32,
+    /// Inclusive start column.
+    pub start_col: usize,
+    /// Exclusive end column (width in cells = `end_col - start_col`).
+    pub end_col: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct TerminalSnapshot {
     pub cols: usize,
@@ -123,7 +135,6 @@ pub struct TerminalSnapshot {
     pub cursor_col: usize,
     pub cursor_row: usize,
     pub cursor_visible: bool,
-    #[allow(dead_code)]
     pub display_offset: usize,
     pub app_cursor: bool,
     pub alt_screen: bool,
@@ -248,6 +259,105 @@ impl TermEngine {
     pub fn scroll_to_bottom(&mut self) {
         self.pinned_offset = 0;
         self.term.scroll_display(Scroll::Bottom);
+    }
+
+    /// Scroll the viewport so `grid_line` (in alacritty grid coordinates,
+    /// `-(history_size as i32) .. (rows as i32)`) is centered vertically.
+    pub fn scroll_to_grid_line(&mut self, grid_line: i32) {
+        let history = self.term.grid().history_size() as i32;
+        let target_row = (self.rows / 2) as i32;
+        let desired_offset = (target_row - grid_line).clamp(0, history);
+        self.pinned_offset = 0;
+        self.term.scroll_display(Scroll::Bottom);
+        if desired_offset > 0 {
+            self.term.scroll_display(Scroll::Delta(desired_offset));
+        }
+    }
+
+    /// Search the entire terminal buffer (scrollback history + active screen)
+    /// for `query`. Returns matches ordered oldest-to-newest (top-to-bottom),
+    /// capped at 10,000 matches. Returns `Err` only when `use_regex` is true
+    /// and the pattern fails to compile.
+    pub fn search_all(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        use_regex: bool,
+    ) -> Result<Vec<TermSearchMatch>, String> {
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pattern = if use_regex {
+            query.to_string()
+        } else {
+            regex::escape(query)
+        };
+        let re = regex::RegexBuilder::new(&pattern)
+            .case_insensitive(!case_sensitive)
+            .build()
+            .map_err(|e| e.to_string())?;
+
+        const MAX_MATCHES: usize = 10_000;
+        let grid = self.term.grid();
+        let history = grid.history_size() as i32;
+        let mut matches = Vec::new();
+        let mut line_text = String::with_capacity(self.cols * 2);
+        // Parallel array of (byte_offset, col, cell_width) for each char in `line_text`.
+        let mut char_map: Vec<(usize, usize, usize)> = Vec::with_capacity(self.cols);
+
+        for line_idx in -history..(self.rows as i32) {
+            let row = &grid[Line(line_idx)];
+            line_text.clear();
+            char_map.clear();
+            let mut last_non_space_byte = 0usize;
+            for col in 0..self.cols {
+                let cell = &row[Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                    || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                let width = if cell.flags.contains(Flags::WIDE_CHAR) {
+                    2
+                } else {
+                    1
+                };
+                let byte_off = line_text.len();
+                let ch = cell.c;
+                line_text.push(ch);
+                char_map.push((byte_off, col, width));
+                if ch != ' ' && ch != '\0' {
+                    last_non_space_byte = line_text.len();
+                }
+            }
+            if last_non_space_byte == 0 {
+                continue;
+            }
+            let trimmed = &line_text[..last_non_space_byte];
+            for m in re.find_iter(trimmed) {
+                if m.start() == m.end() {
+                    continue;
+                }
+                let start_idx = char_map
+                    .binary_search_by_key(&m.start(), |&(b, _, _)| b)
+                    .unwrap_or_else(|i| i.saturating_sub(1));
+                let end_idx = char_map
+                    .partition_point(|&(b, _, _)| b < m.end())
+                    .saturating_sub(1)
+                    .max(start_idx);
+                let start_col = char_map[start_idx].1;
+                let end_col = char_map[end_idx].1 + char_map[end_idx].2;
+                matches.push(TermSearchMatch {
+                    line: line_idx,
+                    start_col,
+                    end_col,
+                });
+                if matches.len() >= MAX_MATCHES {
+                    return Ok(matches);
+                }
+            }
+        }
+        Ok(matches)
     }
 
     pub fn cols(&self) -> usize {
@@ -684,5 +794,52 @@ mod tests {
         eng.feed_bytes(content.as_bytes());
         eng.resize(80, 30);
         assert_eq!(eng.snapshot(ThemeId::MacOsLight).display_offset, 0);
+    }
+
+    #[test]
+    fn search_all_spans_scrollback_and_scrolls_to_match() {
+        let mut eng = TermEngine::new(80, 10);
+        // Push 40 lines so the early ones land in scrollback history.
+        for i in 0..40 {
+            let line = if i == 3 {
+                "2026-12-17 ERROR database timeout and error retry\r\n"
+            } else if i == 35 {
+                "2026-12-17 error connection reset\r\n"
+            } else {
+                "2026-12-17 INFO heartbeat ok\r\n"
+            };
+            eng.feed_bytes(line.as_bytes());
+        }
+
+        // Case-insensitive finds 3 matches (2 on line 3 in scrollback, 1 on line 35).
+        let ci = eng.search_all("error", false, false).unwrap();
+        assert_eq!(ci.len(), 3);
+        assert!(ci[0].line < 0, "first match should be in scrollback history");
+        assert_eq!(ci[0].line, ci[1].line);
+        assert_eq!(ci[0].start_col, 11);
+        assert_eq!(ci[0].end_col, 16);
+
+        // Case-sensitive finds only uppercase "ERROR".
+        let cs = eng.search_all("ERROR", true, false).unwrap();
+        assert_eq!(cs.len(), 1);
+        assert_eq!(cs[0].line, ci[0].line);
+
+        // Regex search finds both timeout and reset.
+        let rx = eng.search_all("timeout|reset", false, true).unwrap();
+        assert_eq!(rx.len(), 2);
+
+        // Invalid regex returns Err cleanly.
+        assert!(eng.search_all("[unclosed", false, true).is_err());
+
+        // Scrolling to the scrollback match brings it into the visible viewport.
+        let target_line = ci[0].line;
+        eng.scroll_to_grid_line(target_line);
+        let snap = eng.snapshot(ThemeId::MacOsLight);
+        let screen_row = target_line + snap.display_offset as i32;
+        assert!(
+            (0..snap.rows as i32).contains(&screen_row),
+            "target line {target_line} with offset {} -> row {screen_row} must be visible",
+            snap.display_offset
+        );
     }
 }

@@ -6121,6 +6121,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "portable-pty",
+ "regex",
  "russh",
  "serde",
  "serde_json",

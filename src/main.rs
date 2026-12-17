@@ -656,6 +656,7 @@ enum ActiveField {
     DownloadDir,
     SnippetTitle,
     SnippetCommand,
+    TermSearch,
 }
 
 /// Sections of the settings sheet (sidebar navigation).
@@ -666,6 +667,7 @@ enum SettingsSection {
     Terminal,
     FileManager,
     Transfer,
+    Shortcuts,
     About,
 }
 
@@ -1487,6 +1489,14 @@ pub(crate) struct WeShellApp {
     pane_drop_target: Option<(String, DropZone)>,
     /// (Pane id, edge zone) currently hovered by a tab drag (split target).
     tab_drop_target: Option<(String, DropZone)>,
+    /// Editor-grade `⌘F` full-scrollback terminal log search state.
+    term_search_open: bool,
+    term_search_query: String,
+    term_search_case: bool,
+    term_search_regex: bool,
+    term_search_regex_err: bool,
+    term_search_matches: Vec<crate::terminal::TermSearchMatch>,
+    term_search_idx: usize,
 }
 
 fn human_size(bytes: u64) -> String {
@@ -1879,6 +1889,13 @@ impl WeShellApp {
             drop_hover: None,
             pane_drop_target: None,
             tab_drop_target: None,
+            term_search_open: false,
+            term_search_query: String::new(),
+            term_search_case: false,
+            term_search_regex: false,
+            term_search_regex_err: false,
+            term_search_matches: Vec::new(),
+            term_search_idx: 0,
         };
 
         cx.spawn(async move |this, cx| loop {
@@ -1929,10 +1946,15 @@ impl WeShellApp {
                 }
 
                 let session_logging = app.session_logging;
+                let mut term_output_changed = false;
                 for group in &mut app.tabs {
                     if group.root.drain_all(app.theme_id, session_logging, &mut learned) {
                         any_changed = true;
+                        term_output_changed = true;
                     }
+                }
+                if term_output_changed && app.term_search_open && !app.term_search_query.is_empty() {
+                    app.recompute_term_search(false);
                 }
                 if !learned.is_empty() {
                     for (pid, pwd) in learned {
@@ -3635,6 +3657,7 @@ impl WeShellApp {
             ActiveField::DownloadDir => &self.download_dir_text,
             ActiveField::SnippetTitle => &self.new_snippet_title,
             ActiveField::SnippetCommand => &self.new_snippet_cmd,
+            ActiveField::TermSearch => &self.term_search_query,
         })
     }
 
@@ -3662,7 +3685,95 @@ impl WeShellApp {
             ActiveField::DownloadDir => &mut self.download_dir_text,
             ActiveField::SnippetTitle => &mut self.new_snippet_title,
             ActiveField::SnippetCommand => &mut self.new_snippet_cmd,
+            ActiveField::TermSearch => &mut self.term_search_query,
         })
+    }
+
+    fn open_term_search(&mut self) {
+        let Some(pane) = self.tabs.get(self.active_tab).and_then(|g| g.active_pane()) else {
+            return;
+        };
+        // Pre-fill from current single-line terminal selection (just like VS Code).
+        if let Some(((r0, c0), (r1, c1))) = pane.selection {
+            if let Ok(eng) = pane.engine.lock() {
+                let sel = eng.extract_text_range(r0, c0, r1, c1);
+                let trimmed = sel.trim();
+                if !trimmed.is_empty() && !trimmed.contains('\n') {
+                    self.term_search_query = trimmed.to_string();
+                }
+            }
+        }
+        self.term_search_open = true;
+        self.active_input = Some(ActiveField::TermSearch);
+        self.recompute_term_search(true);
+    }
+
+    fn close_term_search(&mut self) {
+        self.term_search_open = false;
+        self.term_search_matches.clear();
+        self.term_search_regex_err = false;
+        self.term_search_idx = 0;
+        if self.active_input == Some(ActiveField::TermSearch) {
+            self.active_input = None;
+        }
+    }
+
+    fn recompute_term_search(&mut self, jump_to_match: bool) {
+        if self.term_search_query.is_empty() {
+            self.term_search_matches.clear();
+            self.term_search_regex_err = false;
+            self.term_search_idx = 0;
+            return;
+        }
+        let Some(pane) = self.tabs.get(self.active_tab).and_then(|g| g.active_pane()) else {
+            self.term_search_matches.clear();
+            return;
+        };
+        let Ok(mut eng) = pane.engine.lock() else {
+            return;
+        };
+        match eng.search_all(
+            &self.term_search_query,
+            self.term_search_case,
+            self.term_search_regex,
+        ) {
+            Ok(matches) => {
+                self.term_search_regex_err = false;
+                self.term_search_matches = matches;
+                if self.term_search_matches.is_empty() {
+                    self.term_search_idx = 0;
+                } else {
+                    if jump_to_match {
+                        // Start at the latest (bottom-most) match, ideal for inspecting logs.
+                        self.term_search_idx = self.term_search_matches.len() - 1;
+                        let line = self.term_search_matches[self.term_search_idx].line;
+                        eng.scroll_to_grid_line(line);
+                    } else if self.term_search_idx >= self.term_search_matches.len() {
+                        self.term_search_idx = self.term_search_matches.len() - 1;
+                    }
+                }
+            }
+            Err(_) => {
+                self.term_search_regex_err = true;
+                self.term_search_matches.clear();
+                self.term_search_idx = 0;
+            }
+        }
+    }
+
+    fn step_term_search(&mut self, delta: isize) {
+        if self.term_search_matches.is_empty() {
+            self.recompute_term_search(true);
+            return;
+        }
+        let len = self.term_search_matches.len() as isize;
+        self.term_search_idx = ((self.term_search_idx as isize + delta).rem_euclid(len)) as usize;
+        let target_line = self.term_search_matches[self.term_search_idx].line;
+        if let Some(pane) = self.tabs.get(self.active_tab).and_then(|g| g.active_pane()) {
+            if let Ok(mut eng) = pane.engine.lock() {
+                eng.scroll_to_grid_line(target_line);
+            }
+        }
     }
 
     fn handle_input_key(&mut self, event: &KeyDownEvent, cx: &mut App) -> bool {
@@ -3694,8 +3805,12 @@ impl WeShellApp {
                     ActiveField::DownloadDir => &mut self.download_dir_text,
                     ActiveField::SnippetTitle => &mut self.new_snippet_title,
                     ActiveField::SnippetCommand => &mut self.new_snippet_cmd,
+                    ActiveField::TermSearch => &mut self.term_search_query,
                 };
                 target.push_str(text.trim_end_matches(['\r', '\n']));
+                if field == ActiveField::TermSearch {
+                    self.recompute_term_search(true);
+                }
                 return true;
             }
             return false;
@@ -3742,6 +3857,9 @@ impl WeShellApp {
                         // Esc reverts the text box to the saved value.
                         self.download_dir_text =
                             download_dir_text_value(&self.download_dir);
+                    }
+                    ActiveField::TermSearch => {
+                        self.close_term_search();
                     }
                     _ => {}
                 }
@@ -3883,6 +4001,13 @@ impl WeShellApp {
                         self.new_snippet_cmd.clear();
                         self.active_input = None;
                     }
+                    ActiveField::TermSearch => {
+                        if ks.modifiers.shift {
+                            self.step_term_search(-1);
+                        } else {
+                            self.step_term_search(1);
+                        }
+                    }
                 }
                 return true;
             }
@@ -3938,8 +4063,12 @@ impl WeShellApp {
                     ActiveField::DownloadDir => &mut self.download_dir_text,
                     ActiveField::SnippetTitle => &mut self.new_snippet_title,
                     ActiveField::SnippetCommand => &mut self.new_snippet_cmd,
+                    ActiveField::TermSearch => &mut self.term_search_query,
                 };
                 target.pop();
+                if field == ActiveField::TermSearch {
+                    self.recompute_term_search(true);
+                }
                 return true;
             }
             _ => {
@@ -3967,8 +4096,12 @@ impl WeShellApp {
                             ActiveField::DownloadDir => &mut self.download_dir_text,
                             ActiveField::SnippetTitle => &mut self.new_snippet_title,
                             ActiveField::SnippetCommand => &mut self.new_snippet_cmd,
+                            ActiveField::TermSearch => &mut self.term_search_query,
                         };
                         target.push_str(ch);
+                        if field == ActiveField::TermSearch {
+                            self.recompute_term_search(true);
+                        }
                         return true;
                     }
                 }
@@ -8508,7 +8641,7 @@ fn file_cells(
         //       189, total 335, still inside the 424 available.
         let fade_target = if self.settings_closing { 0.0 } else { 1.0 };
 
-        let sections: [(SettingsSection, &str, &str); 6] = [
+        let sections: [(SettingsSection, &str, &str); 7] = [
             (SettingsSection::General, "通用", "icons/settings.svg"),
             (SettingsSection::Appearance, "外观", "icons/sun.svg"),
             (SettingsSection::Terminal, "终端", "icons/terminal.svg"),
@@ -8518,6 +8651,7 @@ fn file_cells(
                 "icons/folder.svg",
             ),
             (SettingsSection::Transfer, "传输", "icons/download.svg"),
+            (SettingsSection::Shortcuts, "快捷键", "icons/command.svg"),
             (SettingsSection::About, "关于", "icons/info.svg"),
         ];
         let (_, section_title, _) = sections
@@ -8526,21 +8660,32 @@ fn file_cells(
             .copied()
             .unwrap_or(sections[0]);
 
-        // Content pane sits a step darker than the grouped cards so
-        // the inset lists read as lists, in both light and dark.
-        let content_bg = if p.is_light { c(0xeceef1ff) } else { p.bg_base };
-        let card_bg = p.bg_surface;
-        let seg_track_bg = if p.is_light { p.bg_elevated } else { p.bg_base };
+        // Minimalist Linear / WePost palette: pure surface canvas, monochrome
+        // graphite controls & toggles, crisp hairline row dividers (no grey
+        // canvas + heavy white shadow cards).
+        let mono_ink = if p.is_light {
+            c(0x18181bff)
+        } else {
+            c(0xf4f4f5ff)
+        };
+        let mono_on_ink = if p.is_light {
+            c(0xffffffff)
+        } else {
+            c(0x18181bff)
+        };
+        let nav_active_bg = if p.is_light {
+            c(0xeceef2ff)
+        } else {
+            p.bg_elevated
+        };
+        let content_bg = p.bg_surface;
+        let card_bg = if p.is_light { c(0xfafafbff) } else { p.bg_base };
+        let seg_track_bg = if p.is_light { c(0xf1f2f5ff) } else { p.bg_base };
         let seg_thumb_bg = if p.is_light { p.bg_surface } else { p.bg_elevated };
-        let field_bg = if p.is_light { c(0xf5f6f8ff) } else { p.bg_base };
+        let field_bg = if p.is_light { c(0xf7f8faff) } else { p.bg_base };
         let button_bg = if p.is_light { p.bg_surface } else { p.bg_elevated };
 
-        // ---- Grouped inset list scaffolding ----
-        // A group is an optional small gray header, a rounded card
-        // of rows separated by inset hairlines, and an optional
-        // footnote — the System Settings composition, nothing
-        // more. The header is omitted where the section name (or
-        // the row label itself) already says what the group is.
+        // ---- Flat editorial section scaffolding ----
         let group = |header: Option<&str>,
                      body: gpui::AnyElement,
                      footnote: Option<&str>|
@@ -8551,34 +8696,20 @@ fn file_cells(
                 .when_some(header, |el, header| {
                     el.child(
                         div()
-                            .h(px(16.0))
-                            .mb(px(7.0))
-                            .pl(px(2.0))
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.0))
+                            .pb(px(6.0))
+                            .border_b_1()
+                            .border_color(p.border_subtle)
+                            .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_muted)
                             .child(header.to_string()),
                     )
                 })
-                .child(
-                    div()
-                        .rounded(px(10.0))
-                        .bg(card_bg)
-                        .border_1()
-                        .border_color(p.border_subtle)
-                        .shadow_sm()
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .child(body),
-                )
+                .child(div().flex().flex_col().child(body))
                 .when_some(footnote, |el, note| {
                     el.child(
                         div()
-                            .mt(px(8.0))
-                            .pl(px(2.0))
+                            .mt(px(6.0))
                             .text_size(px(11.0))
                             .text_color(p.text_muted)
                             .child(note.to_string()),
@@ -8586,13 +8717,11 @@ fn file_cells(
                 })
                 .into_any_element()
         };
-        let divider = || div().ml(px(14.0)).h(px(1.0)).bg(p.border_subtle);
-        // Standard row: label + description on the left, control in
-        // a strict right-hand column.
+        let divider = || div().w_full().h(px(1.0)).bg(p.border_subtle);
+        // Standard flat row: label + description on the left, control on the right.
         let row = |label: &str, desc: &str, control: gpui::AnyElement| {
             div()
-                .min_h(px(58.0))
-                .px(px(14.0))
+                .min_h(px(54.0))
                 .py(px(12.0))
                 .flex()
                 .items_center()
@@ -8607,6 +8736,7 @@ fn file_cells(
                         .child(
                             div()
                                 .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_primary)
                                 .child(label.to_string()),
                         )
@@ -8689,9 +8819,7 @@ fn file_cells(
         let font_family_row = div()
             .p(px(3.0))
             .rounded(px(8.0))
-            .bg(p.bg_base)
-            .border_1()
-            .border_color(p.border_subtle)
+            .bg(seg_track_bg)
             .flex()
             .flex_wrap()
             .gap(px(3.0))
@@ -8703,13 +8831,11 @@ fn file_cells(
                     .h(px(26.0))
                     .px(px(10.0))
                     .rounded(px(6.0))
-                    .bg(if active { p.bg_surface } else { c(0x00000000) })
-                    .border_1()
-                    .border_color(if active { p.accent_border } else { c(0x00000000) })
+                    .bg(if active { seg_thumb_bg } else { c(0x00000000) })
                     .when(active, |el| el.shadow_sm())
                     .hover(|s| {
                         s.bg(if active {
-                            p.bg_surface
+                            seg_thumb_bg
                         } else {
                             p.bg_hover
                         })
@@ -8724,7 +8850,7 @@ fn file_cells(
                     } else {
                         FontWeight::NORMAL
                     })
-                    .text_color(if active { p.accent } else { p.text_secondary })
+                    .text_color(if active { p.text_primary } else { p.text_secondary })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.font_family = fam_owned.clone();
                         this.save_prefs();
@@ -8890,13 +9016,13 @@ fn file_cells(
             ],
         );
 
-        // ---- Switch (the one short knob transition macOS itself has) ----
+        // ---- Switch (monochrome graphite toggle, WePost / Linear style) ----
         let switch_on = self.show_local_files;
-        let track_off = p.bg_elevated;
+        let track_off = if p.is_light { c(0xe2e4e9ff) } else { p.bg_elevated };
         let local_switch = div()
             .id("pref-show-local-switch")
-            .w(px(40.0))
-            .h(px(24.0))
+            .w(px(38.0))
+            .h(px(22.0))
             .rounded_full()
             .cursor_pointer()
             .flex_shrink_0()
@@ -8912,17 +9038,17 @@ fn file_cells(
             }))
             .child(
                 div()
-                    .size(px(20.0))
+                    .size(px(16.0))
                     .rounded_full()
-                    .bg(c(0xffffffff))
+                    .bg(if switch_on { mono_on_ink } else { c(0xffffffff) })
                     .shadow_sm(),
             )
             .with_spring(
                 "settings-local-switch",
                 SpringAnimation::new(SLIDE_SPRING).to(if switch_on { 1.0 } else { 0.0 }),
                 move |el, t: f32| {
-                    el.pl(px(2.0 + 16.0 * t.clamp(0.0, 1.0)))
-                        .bg(lerp_hsla(track_off, p.accent, t))
+                    el.pl(px(3.0 + 16.0 * t.clamp(0.0, 1.0)))
+                        .bg(lerp_hsla(track_off, mono_ink, t))
                 },
             );
 
@@ -8986,11 +9112,12 @@ fn file_cells(
             ip_rows = ip_rows.child(
                 div()
                     .id(SharedString::from(format!("settings-ip-{label}")))
-                    .h(px(58.0))
-                    .px(px(14.0))
+                    .h(px(54.0))
+                    .px(px(6.0))
+                    .rounded(px(7.0))
                     .flex()
                     .items_center()
-                    .gap(px(24.0))
+                    .gap(px(20.0))
                     .hover(|s| s.bg(p.bg_hover))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -9008,6 +9135,7 @@ fn file_cells(
                             .child(
                                 div()
                                     .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.text_primary)
                                     .child(label),
                             )
@@ -9025,7 +9153,7 @@ fn file_cells(
                             .items_center()
                             .justify_center()
                             .when(selected, |el| {
-                                el.child(icon("icons/check.svg", 15.0, p.accent))
+                                el.child(icon("icons/check.svg", 15.0, mono_ink))
                             }),
                     ),
             );
@@ -9243,9 +9371,7 @@ fn file_cells(
         // ---- Transfer: download directory ----
         let dl_active = self.active_input == Some(ActiveField::DownloadDir);
         let download_row = div()
-            .h(px(102.0))
-            .px(px(14.0))
-            .py(px(14.0))
+            .py(px(12.0))
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -9562,14 +9688,12 @@ fn file_cells(
                 .w(px(38.0))
                 .h(px(22.0))
                 .rounded_full()
-                .bg(if on { p.accent } else { p.bg_elevated })
-                .border_1()
-                .border_color(if on { p.accent } else { p.border_subtle })
+                .bg(if on { mono_ink } else { track_off })
                 .cursor_pointer()
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .px(px(2.0))
+                .px(px(3.0))
                 .justify_end()
                 .when(!on, |el| el.justify_start())
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -9577,7 +9701,13 @@ fn file_cells(
                     this.save_prefs();
                     cx.notify();
                 }))
-                .child(div().size(px(16.0)).rounded_full().bg(c(0xffffffff)).shadow_sm())
+                .child(
+                    div()
+                        .size(px(16.0))
+                        .rounded_full()
+                        .bg(if on { mono_on_ink } else { c(0xffffffff) })
+                        .shadow_sm(),
+                )
         };
 
         let highlight_switch = make_switch(
@@ -9791,7 +9921,6 @@ fn file_cells(
                             .flex_col()
                             .child(
                                 div()
-                                    .px(px(14.0))
                                     .py(px(12.0))
                                     .flex()
                                     .flex_col()
@@ -9845,133 +9974,52 @@ fn file_cells(
                             .child(row(
                                 "选中即自动复制",
                                 "拖选或双击选词松手后自动复制到剪贴板（iTerm2 / Xshell 风格）。",
-                                div()
-                                    .id("pref-copy-on-select")
-                                    .w(px(36.0))
-                                    .h(px(20.0))
-                                    .p(px(2.0))
-                                    .rounded(px(999.0))
-                                    .bg(if self.copy_on_select {
-                                        p.accent
-                                    } else {
-                                        p.bg_elevated
-                                    })
-                                    .border_1()
-                                    .border_color(if self.copy_on_select {
-                                        p.accent
-                                    } else {
-                                        p.border_strong
-                                    })
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .when(self.copy_on_select, |el| el.justify_end())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.copy_on_select = !this.copy_on_select;
-                                        this.save_prefs();
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .w(px(14.0))
-                                            .h(px(14.0))
-                                            .rounded(px(999.0))
-                                            .bg(c(0xffffffff)),
-                                    )
-                                    .into_any_element(),
+                                make_switch(
+                                    "pref-copy-on-select",
+                                    self.copy_on_select,
+                                    |this| this.copy_on_select = !this.copy_on_select,
+                                )
+                                .into_any_element(),
                             ))
                             .child(divider())
                             .child(row(
                                 "终端右键行为",
                                 "弹出菜单，或使用 Xshell/PuTTY 经典模式（有选区复制、无选区粘贴）。",
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .id("pref-rc-menu")
-                                            .h(px(26.0))
-                                            .px_2p5()
-                                            .rounded(px(6.0))
-                                            .bg(if self.right_click_mode == RightClickMode::Menu {
-                                                p.accent_soft
-                                            } else {
-                                                p.bg_base
-                                            })
-                                            .border_1()
-                                            .border_color(
-                                                if self.right_click_mode == RightClickMode::Menu {
-                                                    p.accent_border
-                                                } else {
-                                                    p.border_subtle
-                                                },
-                                            )
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(11.5))
-                                            .text_color(
-                                                if self.right_click_mode == RightClickMode::Menu {
-                                                    p.accent
-                                                } else {
-                                                    p.text_secondary
-                                                },
-                                            )
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                seg_control(
+                                    "settings-seg-right-click",
+                                    if self.right_click_mode == RightClickMode::Menu {
+                                        0
+                                    } else {
+                                        1
+                                    },
+                                    96.0,
+                                    vec![
+                                        seg_item(
+                                            "pref-rc-menu".to_string(),
+                                            "弹出菜单".to_string(),
+                                            96.0,
+                                            self.right_click_mode == RightClickMode::Menu,
+                                            Box::new(|this: &mut Self, _| {
                                                 this.right_click_mode = RightClickMode::Menu;
                                                 this.save_prefs();
-                                                cx.notify();
-                                            }))
-                                            .child("弹出菜单"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("pref-rc-smart")
-                                            .h(px(26.0))
-                                            .px_2p5()
-                                            .rounded(px(6.0))
-                                            .bg(
-                                                if self.right_click_mode
-                                                    == RightClickMode::SmartCopyPaste
-                                                {
-                                                    p.accent_soft
-                                                } else {
-                                                    p.bg_base
-                                                },
-                                            )
-                                            .border_1()
-                                            .border_color(
-                                                if self.right_click_mode
-                                                    == RightClickMode::SmartCopyPaste
-                                                {
-                                                    p.accent_border
-                                                } else {
-                                                    p.border_subtle
-                                                },
-                                            )
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(11.5))
-                                            .text_color(
-                                                if self.right_click_mode
-                                                    == RightClickMode::SmartCopyPaste
-                                                {
-                                                    p.accent
-                                                } else {
-                                                    p.text_secondary
-                                                },
-                                            )
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            }),
+                                        )
+                                        .into_any_element(),
+                                        seg_item(
+                                            "pref-rc-smart".to_string(),
+                                            "智能复制/粘贴".to_string(),
+                                            96.0,
+                                            self.right_click_mode == RightClickMode::SmartCopyPaste,
+                                            Box::new(|this: &mut Self, _| {
                                                 this.right_click_mode =
                                                     RightClickMode::SmartCopyPaste;
                                                 this.save_prefs();
-                                                cx.notify();
-                                            }))
-                                            .child("智能复制/粘贴"),
-                                    )
-                                    .into_any_element(),
+                                            }),
+                                        )
+                                        .into_any_element(),
+                                    ],
+                                )
+                                .into_any_element(),
                             ))
                             .into_any_element(),
                         None,
@@ -9988,6 +10036,7 @@ fn file_cells(
                             let item_icon = match item.action {
                                 ContextMenuAction::Copy => "icons/file.svg",
                                 ContextMenuAction::Paste => "icons/terminal.svg",
+                                ContextMenuAction::Find => "icons/search.svg",
                                 ContextMenuAction::OpenUrl => "icons/info.svg",
                                 ContextMenuAction::SelectAll => "icons/search.svg",
                                 ContextMenuAction::ClearScreen => "icons/refresh-cw.svg",
@@ -9997,8 +10046,7 @@ fn file_cells(
                             };
                             menu_rows = menu_rows.child(
                                 div()
-                                    .px(px(14.0))
-                                    .py(px(8.0))
+                                    .py(px(9.0))
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -10013,7 +10061,7 @@ fn file_cells(
                                                     .w(px(18.0))
                                                     .h(px(18.0))
                                                     .rounded(px(5.0))
-                                                    .bg(p.bg_base)
+                                                    .bg(seg_track_bg)
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
@@ -10025,7 +10073,7 @@ fn file_cells(
                                             .child(icon(
                                                 item_icon,
                                                 13.5,
-                                                if enabled { p.accent } else { p.text_muted },
+                                                if enabled { p.text_primary } else { p.text_muted },
                                             ))
                                             .child(
                                                 div()
@@ -10134,21 +10182,11 @@ fn file_cells(
                                                     .id(SharedString::from(format!(
                                                         "ctx-ord-tog-{idx}"
                                                     )))
-                                                    .w(px(32.0))
-                                                    .h(px(18.0))
-                                                    .p(px(2.0))
+                                                    .w(px(34.0))
+                                                    .h(px(20.0))
+                                                    .p(px(2.5))
                                                     .rounded(px(999.0))
-                                                    .bg(if enabled {
-                                                        p.accent
-                                                    } else {
-                                                        p.bg_elevated
-                                                    })
-                                                    .border_1()
-                                                    .border_color(if enabled {
-                                                        p.accent
-                                                    } else {
-                                                        p.border_strong
-                                                    })
+                                                    .bg(if enabled { mono_ink } else { track_off })
                                                     .cursor_pointer()
                                                     .flex()
                                                     .items_center()
@@ -10167,10 +10205,14 @@ fn file_cells(
                                                     ))
                                                     .child(
                                                         div()
-                                                            .w(px(12.0))
-                                                            .h(px(12.0))
+                                                            .w(px(14.0))
+                                                            .h(px(14.0))
                                                             .rounded(px(999.0))
-                                                            .bg(c(0xffffffff)),
+                                                            .bg(if enabled {
+                                                                mono_on_ink
+                                                            } else {
+                                                                c(0xffffffff)
+                                                            }),
                                                     ),
                                             ),
                                     ),
@@ -10178,8 +10220,7 @@ fn file_cells(
                         }
                         menu_rows = menu_rows.child(divider()).child(
                             div()
-                                .px(px(14.0))
-                                .py(px(8.0))
+                                .py(px(10.0))
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -10261,14 +10302,55 @@ fn file_cells(
                     Some("清空不影响正在进行的传输。"),
                 ))
                 .into_any_element(),
+            SettingsSection::Shortcuts => {
+                let shortcuts: &[(&str, &str, &str)] = &[
+                    ("终端日志搜索", "全量滚动历史实时检索，支持大小写与正则", if cfg!(target_os = "macos") { "⌘ F" } else { "Ctrl+Shift+F" }),
+                    ("下一个 / 上一个搜索结果", "在匹配项间快速跳转并居中滚动", if cfg!(target_os = "macos") { "Enter / ⇧Enter" } else { "Enter / Shift+Enter" }),
+                    ("快速切换主机面板", "模糊搜索并一键连接任意主机", if cfg!(target_os = "macos") { "⌘ P" } else { "Ctrl+P" }),
+                    ("新建本地终端", "打开一个新的本地 Shell 标签页", if cfg!(target_os = "macos") { "⌘ T" } else { "Ctrl+T" }),
+                    ("关闭当前标签页", "关闭当前活动会话", if cfg!(target_os = "macos") { "⌘ W" } else { "Ctrl+W" }),
+                    ("切换侧边栏", "显示或隐藏会话与命令片段面板", if cfg!(target_os = "macos") { "⌘ B" } else { "Ctrl+B" }),
+                    ("批量广播命令", "向当前标签页所有分屏同步发送命令", if cfg!(target_os = "macos") { "⇧ ⌘ I" } else { "Ctrl+Shift+I" }),
+                    ("缩放终端字号", "放大 / 缩小 / 恢复默认字号", if cfg!(target_os = "macos") { "⌘ + / - / 0" } else { "Ctrl + / - / 0" }),
+                    ("打开设置", "打开或关闭全局偏好设置", if cfg!(target_os = "macos") { "⌘ ," } else { "Ctrl+," }),
+                    ("切换全屏", "进入或退出窗口全屏模式", if cfg!(target_os = "macos") { "⌃ ⌘ F" } else { "F11" }),
+                ];
+                let mut rows = div().flex().flex_col();
+                for (i, &(name, desc, keys)) in shortcuts.iter().enumerate() {
+                    if i > 0 {
+                        rows = rows.child(divider());
+                    }
+                    rows = rows.child(row(
+                        name,
+                        desc,
+                        div()
+                            .h(px(24.0))
+                            .px(px(9.0))
+                            .rounded(px(6.0))
+                            .bg(seg_track_bg)
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .font_family("Menlo")
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child(keys)
+                            .into_any_element(),
+                    ));
+                }
+                group(Some("全局与终端快捷键"), rows.into_any_element(), None)
+            }
             SettingsSection::About => div()
                 .flex()
                 .flex_col()
                 .gap(px(22.0))
                 .child(
-                    // App identity, centred like 关于本机.
+                    // App identity, centred cleanly.
                     div()
-                        .h(px(124.0))
+                        .h(px(116.0))
                         .flex()
                         .flex_col()
                         .items_center()
@@ -10276,15 +10358,15 @@ fn file_cells(
                         .gap(px(10.0))
                         .child(
                             div()
-                                .size(px(56.0))
-                                .rounded(px(14.0))
-                                .bg(p.accent_soft)
+                                .size(px(52.0))
+                                .rounded(px(13.0))
+                                .bg(seg_track_bg)
                                 .border_1()
-                                .border_color(p.accent_border)
+                                .border_color(p.border_subtle)
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(icon("icons/terminal.svg", 28.0, p.accent)),
+                                .child(icon("icons/terminal.svg", 26.0, p.text_primary)),
                         )
                         .child(
                             div()
@@ -10294,7 +10376,7 @@ fn file_cells(
                                 .gap(px(3.0))
                                 .child(
                                     div()
-                                        .text_size(px(19.0))
+                                        .text_size(px(18.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(p.text_primary)
                                         .child("WeShell"),
@@ -10307,11 +10389,11 @@ fn file_cells(
                                 ),
                         ),
                 )
-                .child(group(None, update_body, None))
+                .child(group(Some("软件更新"), update_body, None))
                 .into_any_element(),
         };
 
-        // ---- Sidebar navigation (instant native macOS selection, no sliding) ----
+        // ---- Left sidebar navigation (monochrome neutral active pill) ----
         let mut nav = div().flex().flex_col().gap(px(2.0));
         for (sec, label, icon_path) in sections {
             let selected = self.settings_section == sec;
@@ -10325,7 +10407,7 @@ fn file_cells(
                     .items_center()
                     .gap(px(9.0))
                     .rounded(px(7.0))
-                    .when(selected, |el| el.bg(p.accent_soft))
+                    .when(selected, |el| el.bg(nav_active_bg))
                     .when(!selected, |el| el.hover(|s| s.bg(p.bg_hover)))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -10335,49 +10417,37 @@ fn file_cells(
                     }))
                     .child(icon(
                         icon_path,
-                        15.0,
-                        if selected { p.accent } else { p.text_secondary },
+                        14.5,
+                        if selected { p.text_primary } else { p.text_muted },
                     ))
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .text_size(px(12.5))
                             .font_weight(if selected {
                                 FontWeight::MEDIUM
                             } else {
                                 FontWeight::NORMAL
                             })
-                            .text_color(if selected { p.accent } else { p.text_primary })
+                            .text_color(if selected {
+                                p.text_primary
+                            } else {
+                                p.text_secondary
+                            })
                             .child(label),
                     ),
             );
         }
 
-        // Sidebar: title row on the same 24+30 rhythm as the
-        // content header, nav rows, then a quiet muted reset action
-        // under a hairline divider.
         let sidebar = div()
-            .w(px(196.0))
+            .w(px(172.0))
             .flex_shrink_0()
             .bg(p.bg_sidebar)
-            .rounded_tl(px(13.0))
-            .rounded_bl(px(13.0))
             .border_r_1()
             .border_color(p.border_subtle)
+            .pt(px(12.0))
+            .pb(px(10.0))
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .pt(px(24.0))
-                    .px(px(20.0))
-                    .h(px(54.0))
-                    .flex()
-                    .items_center()
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_primary)
-                    .child("设置"),
-            )
-            .child(div().h(px(10.0)))
             .child(nav)
             .child(div().flex_1())
             .child(div().mx(px(14.0)).h(px(1.0)).bg(p.border_subtle))
@@ -10392,118 +10462,88 @@ fn file_cells(
                     .items_center()
                     .gap(px(8.0))
                     .rounded(px(7.0))
-                    .hover(|s| s.bg(p.bg_hover).text_color(p.text_primary))
+                    .hover(|s| s.bg(p.bg_hover))
                     .active(|s| s.opacity(0.75))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.reset_prefs_confirm = true;
                         cx.notify();
                     }))
-                    .child(icon("icons/refresh-cw.svg", 13.5, p.text_muted))
+                    .child(icon("icons/refresh-cw.svg", 13.0, p.text_muted))
                     .child(
                         div()
                             .text_size(px(12.0))
                             .text_color(p.text_muted)
                             .child("恢复默认设置"),
                     ),
-            )
-            .child(div().h(px(10.0)));
+            );
 
-        // Content header: the section name alone, on the same
-        // 24+30 rhythm as the sidebar title, with a macOS
-        // sheet-style circular close button centred on the title
-        // row and flush with the cards' right edge. No subtitle
-        // restating the section name.
-        let section_subtitle = match self.settings_section {
-            SettingsSection::General => "隐私显示、会话日志与主机安全校验",
-            SettingsSection::Appearance => "选择界面与终端一体配色方案",
-            SettingsSection::Terminal => "字体、光标、鼠标剪贴板与右键菜单排序",
-            SettingsSection::FileManager => "远程 SFTP 与本地文件抽屉布局",
-            SettingsSection::Transfer => "默认下载目录与传输记录管理",
-            SettingsSection::About => "版本信息与自动更新检查",
-        };
-        let close_bg = if p.is_light { c(0xe8eaeeff) } else { p.bg_elevated };
-        let close_bg_hover = if p.is_light {
-            c(0xd5d8dfff)
-        } else {
-            p.bg_active
-        };
-        let content = div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
+        // Unified compact 44px top header bar (WePost / Linear aesthetic).
+        let top_bar = div()
+            .h(px(44.0))
+            .flex_shrink_0()
+            .px(px(18.0))
             .bg(content_bg)
-            .rounded_tr(px(14.0))
-            .rounded_br(px(14.0))
+            .border_b_1()
+            .border_color(p.border_subtle)
             .flex()
-            .flex_col()
+            .items_center()
+            .justify_between()
             .child(
                 div()
-                    .flex_shrink_0()
-                    .px(px(26.0))
-                    .py(px(16.0))
-                    .border_b_1()
-                    .border_color(p.border_subtle)
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(18.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(section_title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(p.text_muted)
-                                    .child(section_subtitle),
-                            ),
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("设置"),
                     )
                     .child(
                         div()
-                            .id("settings-close")
-                            .size(px(26.0))
-                            .rounded_full()
-                            .bg(close_bg)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(move |s| s.bg(close_bg_hover))
-                            .active(|s| s.opacity(0.75))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_settings();
-                                cx.notify();
-                            }))
-                            .child(icon("icons/x.svg", 11.5, p.text_secondary)),
+                            .text_size(px(12.0))
+                            .text_color(p.text_muted)
+                            .child(format!("· {section_title}")),
                     ),
             )
             .child(
                 div()
-                    .id("settings-content-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(26.0))
-                    .pt(px(18.0))
-                    .pb(px(28.0))
-                    .child(content_body),
+                    .id("settings-close")
+                    .size(px(26.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(p.bg_hover))
+                    .active(|s| s.opacity(0.75))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_settings();
+                        cx.notify();
+                    }))
+                    .child(icon("icons/x.svg", 13.0, p.text_muted)),
             );
+
+        let content = div()
+            .id("settings-content-scroll")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(content_bg)
+            .overflow_y_scroll()
+            .px(px(28.0))
+            .pt(px(20.0))
+            .pb(px(28.0))
+            .child(content_body);
 
         swallow_mouse_events(
             div()
                 .id("settings-backdrop")
                 .absolute()
                 .inset_0()
-                .bg(c(0x00000055))
+                .bg(c(0x00000028))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -10521,18 +10561,28 @@ fn file_cells(
             swallow_mouse_events(
                 div()
                     .id("settings-sheet")
-                    .w(px(840.0))
-                    .h(px(580.0))
-                    .rounded(px(14.0))
+                    .w(px(820.0))
+                    .h(px(560.0))
+                    .rounded(px(12.0))
                     .bg(content_bg)
                     .border_1()
-                    .border_color(p.border_strong)
+                    .border_color(p.border_subtle)
                     .shadow_lg()
                     .overflow_hidden()
                     .flex()
+                    .flex_col()
                     .on_click(cx.listener(|_, _, _, cx| {
                         cx.stop_propagation();
-                    })),
+                    }))
+                    .child(top_bar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .child(sidebar)
+                            .child(content),
+                    ),
             )
             .with_spring(
                 "settings-sheet-fade",
@@ -10548,9 +10598,7 @@ fn file_cells(
                     let dy = ((1.0 - t) * 14.0).round();
                     el.opacity(t).mt(px(dy))
                 },
-            )
-            .child(sidebar)
-            .child(content),
+            ),
         )
     }
 
@@ -10638,6 +10686,19 @@ fn file_cells(
                     marked_text,
                     ime_enabled,
                     vi_search_term: pane.vi_search_term.clone(),
+                    search_matches: if is_active_pane && self.term_search_open {
+                        self.term_search_matches.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    active_search_match: if is_active_pane
+                        && self.term_search_open
+                        && !self.term_search_matches.is_empty()
+                    {
+                        Some(self.term_search_idx)
+                    } else {
+                        None
+                    },
                     highlight_rules: if self.highlight_enabled {
                         self.highlight_rules.clone()
                     } else {
@@ -11139,7 +11200,10 @@ fn file_cells(
                             .w_full()
                             .relative()
                             .overflow_hidden()
-                            .child(canvas),
+                            .child(canvas)
+                            .when(is_active_pane && self.term_search_open, |el| {
+                                el.child(self.render_term_search_bar(p, cx))
+                            }),
                     )
                     .when(connecting, |el| {
                         let frame = self.spinner_frame;
@@ -11547,6 +11611,269 @@ fn file_cells(
         }
     }
 
+    /// Floating editor-grade `⌘F` search bar anchored top-right of the active
+    /// terminal pane. Searches the full scrollback history + visible viewport
+    /// in real time with `Aa` (case), `.*` (regex), match counter, and `↑`/`↓`
+    /// navigation.
+    fn render_term_search_bar(
+        &self,
+        p: AppTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.active_input == Some(ActiveField::TermSearch);
+        let has_query = !self.term_search_query.is_empty();
+        let has_matches = !self.term_search_matches.is_empty();
+        let count_text = if self.term_search_regex_err {
+            "正则错误".to_string()
+        } else if !has_query {
+            String::new()
+        } else if !has_matches {
+            "无结果".to_string()
+        } else {
+            format!("{} / {}", self.term_search_idx + 1, self.term_search_matches.len())
+        };
+        let count_color = if self.term_search_regex_err || (has_query && !has_matches) {
+            c(0xef4444ff)
+        } else {
+            p.text_muted
+        };
+        let toggle_active_bg = if p.is_light {
+            c(0x18181bff)
+        } else {
+            c(0xf4f4f5ff)
+        };
+        let toggle_active_fg = if p.is_light {
+            c(0xffffffff)
+        } else {
+            c(0x18181bff)
+        };
+
+        div()
+            .id("term-search-bar")
+            .absolute()
+            .top(px(10.0))
+            .right(px(14.0))
+            .h(px(36.0))
+            .px_2()
+            .rounded(px(9.0))
+            .bg(p.bg_surface)
+            .border_1()
+            .border_color(if self.term_search_regex_err {
+                c(0xef4444aa)
+            } else {
+                p.border_strong
+            })
+            .shadow_lg()
+            .flex()
+            .items_center()
+            .gap_1()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            // Search icon + input box
+            .child(
+                div()
+                    .id("term-search-input")
+                    .w(px(192.0))
+                    .h(px(26.0))
+                    .px_2()
+                    .rounded(px(6.0))
+                    .bg(p.bg_elevated)
+                    .border_1()
+                    .border_color(if active {
+                        p.border_strong
+                    } else {
+                        c(0x00000000)
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.active_input = Some(ActiveField::TermSearch);
+                            this.focus_handle.focus(window, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(icon("icons/search.svg", 12.0, p.text_muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_size(px(12.0))
+                            .child(render_input_value(
+                                &self.term_search_query,
+                                "搜索终端日志…",
+                                active,
+                                false,
+                                self.cursor_blink_on,
+                                p,
+                                self.input_ime(ActiveField::TermSearch, cx),
+                            )),
+                    ),
+            )
+            // Match count badge
+            .when(!count_text.is_empty(), |el| {
+                el.child(
+                    div()
+                        .px_1()
+                        .font_family("Menlo")
+                        .text_size(px(11.0))
+                        .text_color(count_color)
+                        .whitespace_nowrap()
+                        .child(count_text),
+                )
+            })
+            // Case-sensitive toggle (Aa)
+            .child(
+                div()
+                    .id("term-search-case")
+                    .h(px(22.0))
+                    .px_1p5()
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .font_family("Menlo")
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(if self.term_search_case {
+                        toggle_active_bg
+                    } else {
+                        c(0x00000000)
+                    })
+                    .text_color(if self.term_search_case {
+                        toggle_active_fg
+                    } else {
+                        p.text_muted
+                    })
+                    .when(!self.term_search_case, |el| el.hover(|s| s.bg(p.bg_hover)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.term_search_case = !this.term_search_case;
+                        this.recompute_term_search(true);
+                        this.active_input = Some(ActiveField::TermSearch);
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    }))
+                    .child("Aa"),
+            )
+            // Regex toggle (.*)
+            .child(
+                div()
+                    .id("term-search-regex")
+                    .h(px(22.0))
+                    .px_1p5()
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .font_family("Menlo")
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(if self.term_search_regex {
+                        toggle_active_bg
+                    } else {
+                        c(0x00000000)
+                    })
+                    .text_color(if self.term_search_regex {
+                        toggle_active_fg
+                    } else {
+                        p.text_muted
+                    })
+                    .when(!self.term_search_regex, |el| el.hover(|s| s.bg(p.bg_hover)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.term_search_regex = !this.term_search_regex;
+                        this.recompute_term_search(true);
+                        this.active_input = Some(ActiveField::TermSearch);
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    }))
+                    .child(".*"),
+            )
+            // Hairline separator
+            .child(div().w(px(1.0)).h(px(14.0)).mx_0p5().bg(p.border_subtle))
+            // Prev match (↑)
+            .child(
+                div()
+                    .id("term-search-prev")
+                    .size(px(22.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(12.0))
+                    .text_color(if has_matches {
+                        p.text_primary
+                    } else {
+                        p.text_muted
+                    })
+                    .hover(|s| s.bg(p.bg_hover))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.step_term_search(-1);
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    }))
+                    .child("↑"),
+            )
+            // Next match (↓)
+            .child(
+                div()
+                    .id("term-search-next")
+                    .size(px(22.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(12.0))
+                    .text_color(if has_matches {
+                        p.text_primary
+                    } else {
+                        p.text_muted
+                    })
+                    .hover(|s| s.bg(p.bg_hover))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.step_term_search(1);
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    }))
+                    .child("↓"),
+            )
+            // Close (×)
+            .child(
+                div()
+                    .id("term-search-close")
+                    .size(px(22.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.bg_hover))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_term_search();
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    }))
+                    .child(icon("icons/x.svg", 11.0, p.text_muted)),
+            )
+    }
+
     fn render_context_menu(
         &self,
         p: AppTheme,
@@ -11887,6 +12214,22 @@ fn file_cells(
                                             paste_clipboard_to_tab(t, &text);
                                         }
                                     }
+                                    this.focus_handle.focus(window, cx);
+                                }),
+                            ));
+                        }
+                        ContextMenuAction::Find => {
+                            box_el = box_el.child(menu_item(
+                                "ctx-term-find",
+                                "icons/search.svg",
+                                if cfg!(target_os = "macos") {
+                                    "搜索日志  ⌘F"
+                                } else {
+                                    "搜索日志  Ctrl+Shift+F"
+                                },
+                                false,
+                                Box::new(move |this, window, cx| {
+                                    this.open_term_search();
                                     this.focus_handle.focus(window, cx);
                                 }),
                             ));
@@ -12301,6 +12644,9 @@ impl EntityInputHandler for WeShellApp {
                 }
             }
             self.ime.clear_all();
+            if self.active_input == Some(ActiveField::TermSearch) {
+                self.recompute_term_search(true);
+            }
         } else {
             if self.terminal_ime_allowed() && !text.is_empty() {
                 if let Some(group) = self.tabs.get_mut(self.active_tab) {
@@ -13101,14 +13447,28 @@ impl Render for WeShellApp {
                             cx.quit();
                             return;
                         }
-                        // Ctrl+⌘F: the standard macOS fullscreen toggle.
+                        // Ctrl+⌘F: macOS fullscreen toggle; ⌘F: editor-grade log search.
                         "f" => {
                             if ev.keystroke.modifiers.control {
                                 window.toggle_fullscreen();
-                                cx.stop_propagation();
-                                cx.notify();
-                                return;
+                            } else {
+                                this.open_term_search();
+                                this.focus_handle.focus(window, cx);
                             }
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        // ⌘G / Shift+⌘G: next / previous search match.
+                        "g" if this.term_search_open => {
+                            if ev.keystroke.modifiers.shift {
+                                this.step_term_search(-1);
+                            } else {
+                                this.step_term_search(1);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
                         }
                         "p" => {
                             this.palette_open = !this.palette_open;
@@ -13140,7 +13500,7 @@ impl Render for WeShellApp {
                             cx.notify();
                             return;
                         }
-                        "1" | "2" | "3" | "4" | "5" | "6"
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7"
                             if this.settings_open && !this.settings_closing =>
                         {
                             this.commit_download_dir_text();
@@ -13150,6 +13510,7 @@ impl Render for WeShellApp {
                                 "3" => SettingsSection::Terminal,
                                 "4" => SettingsSection::FileManager,
                                 "5" => SettingsSection::Transfer,
+                                "6" => SettingsSection::Shortcuts,
                                 _ => SettingsSection::About,
                             };
                             cx.stop_propagation();
@@ -13201,6 +13562,19 @@ impl Render for WeShellApp {
                         }
                         _ => {}
                     }
+                }
+
+                // Ctrl+Shift+F (cross-platform) opens terminal log search.
+                if ev.keystroke.modifiers.control
+                    && ev.keystroke.modifiers.shift
+                    && !ev.keystroke.modifiers.platform
+                    && ev.keystroke.key.as_str().eq_ignore_ascii_case("f")
+                {
+                    this.open_term_search();
+                    this.focus_handle.focus(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
                 }
 
                 // The ⋮ drawer menu is open: Esc closes it; every other

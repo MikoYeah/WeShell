@@ -273,6 +273,7 @@ impl Default for RightClickMode {
 pub enum ContextMenuAction {
     Copy,
     Paste,
+    Find,
     OpenUrl,
     SelectAll,
     ClearScreen,
@@ -286,6 +287,7 @@ impl ContextMenuAction {
         match self {
             Self::Copy => "复制",
             Self::Paste => "粘贴",
+            Self::Find => "搜索日志",
             Self::OpenUrl => "打开链接",
             Self::SelectAll => "全选当前屏",
             Self::ClearScreen => "清空屏幕",
@@ -307,6 +309,7 @@ pub fn default_context_menu_items() -> Vec<ContextMenuItemPref> {
     [
         ContextMenuAction::Copy,
         ContextMenuAction::Paste,
+        ContextMenuAction::Find,
         ContextMenuAction::OpenUrl,
         ContextMenuAction::SelectAll,
         ContextMenuAction::ClearScreen,
@@ -410,10 +413,17 @@ pub fn preferences_path() -> PathBuf {
 }
 
 pub fn load_preferences() -> Preferences {
-    match fs::read_to_string(preferences_path()) {
+    let mut prefs: Preferences = match fs::read_to_string(preferences_path()) {
         Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
         Err(_) => Preferences::default(),
+    };
+    // Backfill any newly added context menu actions into older preferences files.
+    for def in default_context_menu_items() {
+        if !prefs.context_menu_items.iter().any(|it| it.action == def.action) {
+            prefs.context_menu_items.push(def);
+        }
     }
+    prefs
 }
 
 pub fn save_preferences(prefs: &Preferences) -> anyhow::Result<()> {

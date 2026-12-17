@@ -346,6 +346,10 @@ pub struct TerminalCanvasElement {
     pub ime_enabled: bool,
     /// Active vi/less search term for whole-word match highlighting in alt_screen.
     pub vi_search_term: Option<String>,
+    /// Active `⌘F` full-scrollback search matches (rendered when non-empty).
+    pub search_matches: Vec<crate::terminal::TermSearchMatch>,
+    /// Index into `search_matches` for the currently focused match.
+    pub active_search_match: Option<usize>,
     /// Active keyword highlight rules (ERROR / WARN / SUCCESS …).
     pub highlight_rules: Vec<crate::config::HighlightRule>,
 }
@@ -626,6 +630,53 @@ impl Element for TerminalCanvasElement {
                             ));
                         }
                     }
+                }
+            }
+        }
+
+        // Paint `⌘F` editor-grade full-scrollback search matches.
+        if !self.search_matches.is_empty() {
+            let offset = prepaint.snapshot.display_offset as i32;
+            let rows_i32 = prepaint.snapshot.rows as i32;
+            let cols = prepaint.snapshot.cols;
+            let other_bg = if is_light {
+                hsla(48.0 / 360.0, 0.96, 0.56, 0.36)
+            } else {
+                hsla(48.0 / 360.0, 0.90, 0.52, 0.26)
+            };
+            let active_bg = if is_light {
+                hsla(26.0 / 360.0, 0.98, 0.54, 0.58)
+            } else {
+                hsla(28.0 / 360.0, 0.96, 0.54, 0.54)
+            };
+            let active_bar = if is_light {
+                hsla(20.0 / 360.0, 0.95, 0.45, 0.95)
+            } else {
+                hsla(32.0 / 360.0, 0.98, 0.62, 0.95)
+            };
+            for (i, m) in self.search_matches.iter().enumerate() {
+                let screen_row = m.line + offset;
+                if screen_row < 0 || screen_row >= rows_i32 {
+                    continue;
+                }
+                let start_col = m.start_col.min(cols);
+                let end_col = m.end_col.min(cols);
+                if end_col <= start_col {
+                    continue;
+                }
+                let is_active = self.active_search_match == Some(i);
+                let x = origin_x + cw * start_col as f32;
+                let y = origin_y + lh * screen_row as f32;
+                let w = cw * (end_col - start_col) as f32;
+                window.paint_quad(fill(
+                    Bounds::new(point(x, y), size(w, lh)),
+                    if is_active { active_bg } else { other_bg },
+                ));
+                if is_active {
+                    window.paint_quad(fill(
+                        Bounds::new(point(x, y + lh - px(2.0)), size(w, px(2.0))),
+                        active_bar,
+                    ));
                 }
             }
         }
