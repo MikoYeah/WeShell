@@ -1012,6 +1012,10 @@ fn run_local_shell(
     let mut cmd = CommandBuilder::new(&shell);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
+    // Prevent macOS /etc/zshrc_Apple_Terminal from restoring broken Terminal.app
+    // ~/.zsh_sessions/*.session files (which emit `command not found: Saving`).
+    #[cfg(target_os = "macos")]
+    cmd.env("SHELL_SESSIONS_DISABLE", "1");
     // Ensure a UTF-8 locale for the local PTY: GUI-launched apps on macOS often
     // inherit an empty/C locale, causing zsh to count multi-byte prompt glyphs
     // (like `❯`, 3 UTF-8 bytes) as 3 columns instead of 1 and leaving orphaned

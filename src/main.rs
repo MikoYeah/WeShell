@@ -140,6 +140,7 @@ struct InputIme {
     focus_handle: FocusHandle,
     marked: String,
     selected_all: bool,
+    sel_range: Option<(usize, usize)>,
 }
 
 fn render_input_value(
@@ -179,6 +180,7 @@ fn render_input_value(
         _ => String::new(),
     };
     let selected_all = ime.as_ref().map(|i| i.selected_all).unwrap_or(false);
+    let sel_range = ime.as_ref().and_then(|i| i.sel_range);
     let registrar = ime.map(|i| ImeRegistrarElement {
         app: i.app,
         focus_handle: i.focus_handle,
@@ -199,27 +201,48 @@ fn render_input_value(
         } else {
             val.to_string()
         };
+        let char_len = shown.chars().count();
+        let eff_sel = if active && selected_all && char_len > 0 {
+            Some((0, char_len))
+        } else if active {
+            sel_range.and_then(|(a, b)| {
+                let s = a.min(b).min(char_len);
+                let e = a.max(b).min(char_len);
+                (e > s).then_some((s, e))
+            })
+        } else {
+            None
+        };
+        let has_sel = eff_sel.is_some();
+        let text_el = if let Some((s, e)) = eff_sel {
+            let before: String = shown.chars().take(s).collect();
+            let mid: String = shown.chars().skip(s).take(e - s).collect();
+            let after: String = shown.chars().skip(e).collect();
+            div()
+                .flex()
+                .items_center()
+                .when(!before.is_empty(), |el| {
+                    el.child(div().text_color(p.text_primary).child(before))
+                })
+                .child(
+                    div()
+                        .rounded(px(3.0))
+                        .bg(p.accent)
+                        .text_color(p.on_accent)
+                        .child(mid),
+                )
+                .when(!after.is_empty(), |el| {
+                    el.child(div().text_color(p.text_primary).child(after))
+                })
+        } else {
+            div().text_color(p.text_primary).child(shown)
+        };
         div()
             .flex()
             .items_center()
             .overflow_hidden()
             .whitespace_nowrap()
-            .child(
-                div()
-                    .px(px(if selected_all && active { 2.0 } else { 0.0 }))
-                    .rounded(px(3.0))
-                    .bg(if selected_all && active {
-                        p.accent
-                    } else {
-                        c(0x00000000)
-                    })
-                    .text_color(if selected_all && active {
-                        p.on_accent
-                    } else {
-                        p.text_primary
-                    })
-                    .child(shown),
-            )
+            .child(text_el)
             .when(!marked_shown.is_empty(), |el| {
                 el.child(
                     div()
@@ -229,7 +252,7 @@ fn render_input_value(
                         .child(marked_shown),
                 )
             })
-            .when(active && !selected_all, |el| el.child(caret))
+            .when(active && !has_sel, |el| el.child(caret))
             .when_some(registrar, |el, r| el.child(r))
     }
 }
@@ -1609,6 +1632,12 @@ pub(crate) struct WeShellApp {
     active_input: Option<ActiveField>,
     /// True when the user pressed ⌘A or double-clicked inside the active input box.
     input_selected_all: bool,
+    /// Optional character-range selection `(start, end)` from mouse dragging inside an input box.
+    input_sel_range: Option<(usize, usize)>,
+    /// Live mouse drag selection state inside the terminal `⌘F` search box.
+    term_search_selecting: bool,
+    term_search_drag_anchor: usize,
+    term_search_drag_start_x: f32,
     /// Live IME composition state (terminal pane / active input box).
     /// See `ime.rs`: the terminal side remembers its pane, so a
     /// switch drops a stale composition instead of committing it in
@@ -2042,6 +2071,10 @@ impl WeShellApp {
             context_menu: None,
             active_input: None,
             input_selected_all: false,
+            input_sel_range: None,
+            term_search_selecting: false,
+            term_search_drag_anchor: 0,
+            term_search_drag_start_x: 0.0,
             ime: ImeState::new(),
             focus_handle,
             ssh_form: NewSshForm::default(),
@@ -4081,6 +4114,7 @@ impl WeShellApp {
             focus_handle: self.focus_handle.clone(),
             marked: self.ime.input_marked.clone().unwrap_or_default(),
             selected_all: self.input_selected_all,
+            sel_range: self.input_sel_range,
         })
     }
 
@@ -4213,6 +4247,37 @@ impl WeShellApp {
     }
 
     fn step_term_search(&mut self, delta: isize) {
+        if self.term_search_query.is_empty() {
+            return;
+        }
+        // Inside vim / less (alternate screen), stepping next/prev seamlessly
+        // drives vim/less's native full-file `/` + `n` / `N` search so the user
+        // searches the ENTIRE file (not just the visible 34 rows)!
+        let in_alt = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|g| g.active_pane())
+            .and_then(|pane| pane.engine.lock().ok())
+            .map(|e| e.snapshot(self.theme_id).alt_screen)
+            .unwrap_or(false);
+        if in_alt {
+            let q = self.term_search_query.clone();
+            if let Some(pane) = self
+                .tabs
+                .get_mut(self.active_tab)
+                .and_then(|g| g.active_pane_mut())
+            {
+                if pane.vi_search_term.as_deref() != Some(q.as_str()) {
+                    pane.vi_search_term = Some(q.clone());
+                    let prefix = if delta < 0 { "?" } else { "/" };
+                    pane.write_str(&format!("\x1b{prefix}{q}\r"));
+                } else {
+                    pane.write_str(if delta < 0 { "N" } else { "n" });
+                }
+            }
+            return;
+        }
+
         if self.term_search_matches.is_empty() {
             self.recompute_term_search(true);
             return;
@@ -4240,29 +4305,70 @@ impl WeShellApp {
         if cmd_mod {
             match ks.key.as_str() {
                 "a" => {
-                    if let Some(txt) = self.active_input_text() {
-                        if !txt.is_empty() {
-                            self.input_selected_all = true;
-                        }
+                    let len = self
+                        .active_input_text()
+                        .map(|t| t.chars().count())
+                        .unwrap_or(0);
+                    if len > 0 {
+                        self.input_selected_all = true;
+                        self.input_sel_range = Some((0, len));
                     }
                     return true;
                 }
                 "c" => {
                     if let Some(txt) = self.active_input_text() {
                         if !txt.is_empty() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(txt.to_string()));
+                            let clip = if let Some((s, e)) = self.input_sel_range {
+                                let lo = s.min(e);
+                                let hi = s.max(e);
+                                if hi > lo {
+                                    txt.chars().skip(lo).take(hi - lo).collect::<String>()
+                                } else {
+                                    txt.to_string()
+                                }
+                            } else {
+                                txt.to_string()
+                            };
+                            cx.write_to_clipboard(ClipboardItem::new_string(clip));
                         }
                     }
                     return true;
                 }
                 "x" => {
+                    let sel = self.input_sel_range;
+                    let all = self.input_selected_all;
                     if let Some(txt) = self.active_input_text().map(|s| s.to_string()) {
                         if !txt.is_empty() {
+                            if !all {
+                                if let Some((s, e)) = sel {
+                                    let lo = s.min(e);
+                                    let hi = s.max(e);
+                                    if hi > lo {
+                                        let cut: String =
+                                            txt.chars().skip(lo).take(hi - lo).collect();
+                                        let kept: String = txt
+                                            .chars()
+                                            .take(lo)
+                                            .chain(txt.chars().skip(hi))
+                                            .collect();
+                                        cx.write_to_clipboard(ClipboardItem::new_string(cut));
+                                        if let Some(t) = self.active_input_text_mut() {
+                                            *t = kept;
+                                        }
+                                        self.input_sel_range = None;
+                                        if field == ActiveField::TermSearch {
+                                            self.recompute_term_search(true);
+                                        }
+                                        return true;
+                                    }
+                                }
+                            }
                             cx.write_to_clipboard(ClipboardItem::new_string(txt));
                             if let Some(t) = self.active_input_text_mut() {
                                 t.clear();
                             }
                             self.input_selected_all = false;
+                            self.input_sel_range = None;
                             if field == ActiveField::TermSearch {
                                 self.recompute_term_search(true);
                             }
@@ -4275,6 +4381,7 @@ impl WeShellApp {
                         t.clear();
                     }
                     self.input_selected_all = false;
+                    self.input_sel_range = None;
                     if field == ActiveField::TermSearch {
                         self.recompute_term_search(true);
                     }
@@ -4283,12 +4390,26 @@ impl WeShellApp {
                 "v" => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         let clear_first = self.input_selected_all;
+                        let sel = self.input_sel_range.take();
                         self.input_selected_all = false;
+                        let ins = text.trim_end_matches(['\r', '\n']);
                         if let Some(target) = self.active_input_text_mut() {
                             if clear_first {
                                 target.clear();
+                                target.push_str(ins);
+                            } else if let Some((s, e)) = sel {
+                                let lo = s.min(e);
+                                let hi = s.max(e);
+                                if hi > lo {
+                                    let before: String = target.chars().take(lo).collect();
+                                    let after: String = target.chars().skip(hi).collect();
+                                    *target = format!("{before}{ins}{after}");
+                                } else {
+                                    target.push_str(ins);
+                                }
+                            } else {
+                                target.push_str(ins);
                             }
-                            target.push_str(text.trim_end_matches(['\r', '\n']));
                         }
                         if field == ActiveField::TermSearch {
                             self.recompute_term_search(true);
@@ -4528,10 +4649,24 @@ impl WeShellApp {
             },
             "backspace" => {
                 let clear_all = self.input_selected_all;
+                let sel = self.input_sel_range.take();
                 self.input_selected_all = false;
                 if let Some(target) = self.active_input_text_mut() {
                     if clear_all {
                         target.clear();
+                    } else if let Some((s, e)) = sel {
+                        let lo = s.min(e);
+                        let hi = s.max(e);
+                        if hi > lo {
+                            let kept: String = target
+                                .chars()
+                                .take(lo)
+                                .chain(target.chars().skip(hi))
+                                .collect();
+                            *target = kept;
+                        } else {
+                            target.pop();
+                        }
                     } else {
                         target.pop();
                     }
@@ -4545,12 +4680,25 @@ impl WeShellApp {
                 if let Some(ch) = &ks.key_char {
                     if !ks.modifiers.platform && !ks.modifiers.control {
                         let clear_all = self.input_selected_all;
+                        let sel = self.input_sel_range.take();
                         self.input_selected_all = false;
                         if let Some(target) = self.active_input_text_mut() {
                             if clear_all {
                                 target.clear();
+                                target.push_str(ch);
+                            } else if let Some((s, e)) = sel {
+                                let lo = s.min(e);
+                                let hi = s.max(e);
+                                if hi > lo {
+                                    let before: String = target.chars().take(lo).collect();
+                                    let after: String = target.chars().skip(hi).collect();
+                                    *target = format!("{before}{ch}{after}");
+                                } else {
+                                    target.push_str(ch);
+                                }
+                            } else {
+                                target.push_str(ch);
                             }
-                            target.push_str(ch);
                         }
                         if field == ActiveField::TermSearch {
                             self.recompute_term_search(true);
@@ -10566,7 +10714,7 @@ fn file_cells(
             c(0x18181bff)
         };
         let nav_active_bg = if p.is_light {
-            c(0xeceef2ff)
+            c(0xffffffff)
         } else {
             p.bg_elevated
         };
@@ -12276,7 +12424,12 @@ fn file_cells(
                     .items_center()
                     .gap(px(9.0))
                     .rounded(px(7.0))
-                    .when(selected, |el| el.bg(nav_active_bg))
+                    .when(selected, |el| {
+                        el.bg(nav_active_bg)
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .shadow_xs()
+                    })
                     .when(!selected, |el| el.hover(|s| s.bg(p.bg_hover)))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -12416,7 +12569,7 @@ fn file_cells(
                 .id("settings-backdrop")
                 .absolute()
                 .inset_0()
-                .bg(c(0x00000028))
+                .bg(c(0x00000038))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -12439,8 +12592,27 @@ fn file_cells(
                     .rounded(px(12.0))
                     .bg(content_bg)
                     .border_1()
-                    .border_color(p.border_subtle)
-                    .shadow_lg()
+                    .border_color(if p.is_light {
+                        c(0x00000024)
+                    } else {
+                        c(0xffffff1c)
+                    })
+                    .shadow(vec![
+                        gpui::BoxShadow {
+                            color: gpui::hsla(0.0, 0.0, 0.0, if p.is_light { 0.10 } else { 0.35 }),
+                            offset: point(px(0.0), px(2.0)),
+                            blur_radius: px(8.0),
+                            spread_radius: px(0.0),
+                            inset: false,
+                        },
+                        gpui::BoxShadow {
+                            color: gpui::hsla(0.0, 0.0, 0.0, if p.is_light { 0.22 } else { 0.55 }),
+                            offset: point(px(0.0), px(22.0)),
+                            blur_radius: px(56.0),
+                            spread_radius: px(-8.0),
+                            inset: false,
+                        },
+                    ])
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -12894,7 +13066,17 @@ fn file_cells(
                             let dr = 1.0 - fx;
                             let dt = fy;
                             let db = 1.0 - fy;
-                            let min_d = dl.min(dr).min(dt).min(db);
+                            let mut sorted = [dl, dr, dt, db];
+                            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                            let min_d = sorted[0];
+                            let second_d = sorted[1];
+                            // Corner hysteresis dead-zone: near a 45° diagonal boundary
+                            // where horizontal & vertical edges are nearly tied, hold the
+                            // current layout instead of flip-flopping!
+                            if min_d <= 0.30 && (second_d - min_d) < 0.08 {
+                                cx.stop_propagation();
+                                return;
+                            }
                             let zone = if min_d > 0.30 {
                                 DropZone::Center
                             } else if (min_d - dl).abs() < 1e-4 {
@@ -13758,10 +13940,53 @@ fn file_cells(
                         cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
                             this.active_input = Some(ActiveField::TermSearch);
-                            this.input_selected_all =
-                                ev.click_count >= 2 && !this.term_search_query.is_empty();
+                            let char_len = this.term_search_query.chars().count();
+                            if ev.click_count >= 2 && char_len > 0 {
+                                this.input_selected_all = true;
+                                this.input_sel_range = Some((0, char_len));
+                                this.term_search_selecting = false;
+                            } else {
+                                this.input_selected_all = false;
+                                this.input_sel_range = None;
+                                this.term_search_selecting = true;
+                                this.term_search_drag_start_x = f32::from(ev.position.x);
+                                // Approximate char index from right-anchored monospace text
+                                this.term_search_drag_anchor = char_len;
+                            }
                             this.focus_handle.focus(window, cx);
                             cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                        if !this.term_search_selecting {
+                            return;
+                        }
+                        let char_len = this.term_search_query.chars().count();
+                        if char_len == 0 {
+                            return;
+                        }
+                        let dx = f32::from(ev.position.x) - this.term_search_drag_start_x;
+                        if dx.abs() < 4.0 {
+                            return;
+                        }
+                        let delta_chars = (dx / 7.2).round() as isize;
+                        if delta_chars < 0 {
+                            let start = (char_len as isize + delta_chars).clamp(0, char_len as isize)
+                                as usize;
+                            this.input_sel_range = Some((start, char_len));
+                        } else {
+                            let end = (delta_chars as usize).min(char_len);
+                            this.input_sel_range = Some((0, end));
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if this.term_search_selecting {
+                                this.term_search_selecting = false;
+                                cx.notify();
+                            }
                         }),
                     )
                     .child(icon("icons/search.svg", 12.0, p.text_muted))
@@ -13770,6 +13995,7 @@ fn file_cells(
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
+                            .font_family("Menlo")
                             .text_size(px(12.0))
                             .child(render_input_value(
                                 &self.term_search_query,
