@@ -11093,7 +11093,12 @@ fn file_cells(
         }
     }
 
-    fn render_context_menu(&self, p: AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_context_menu(
+        &self,
+        p: AppTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let Some(menu) = &self.context_menu else {
             return div().into_any_element();
         };
@@ -11515,6 +11520,47 @@ fn file_cells(
             }
         };
 
+        let (est_w, est_h): (f32, f32) = match &menu.target {
+            ContextTarget::Host(_) => (160.0, 140.0),
+            ContextTarget::Group(_) => (168.0, 140.0),
+            ContextTarget::SidebarBlank => (168.0, 110.0),
+            ContextTarget::Tab(_) => (168.0, 130.0),
+            ContextTarget::TerminalPane {
+                has_selection,
+                clicked_url,
+                multi_pane,
+                ..
+            } => {
+                let mut rows = 5usize; // paste, select-all, clear, split-h, split-v
+                if *has_selection {
+                    rows += 1;
+                }
+                if clicked_url.is_some() {
+                    rows += 1;
+                }
+                if *multi_pane {
+                    rows += 1;
+                }
+                (180.0, (rows as f32) * 30.0 + 28.0)
+            }
+        };
+        let vp = window.viewport_size();
+        let vp_w = f32::from(vp.width);
+        let vp_h = f32::from(vp.height);
+        let margin = 8.0_f32;
+        let raw_x = f32::from(menu.x);
+        let raw_y = f32::from(menu.y);
+        let clamped_x = if raw_x + est_w + margin > vp_w {
+            (raw_x - est_w).max(margin).min((vp_w - est_w - margin).max(margin))
+        } else {
+            raw_x.max(margin)
+        };
+        let clamped_y = if raw_y + est_h + margin > vp_h {
+            (raw_y - est_h).max(margin).min((vp_h - est_h - margin).max(margin))
+        } else {
+            raw_y.max(margin)
+        };
+
         swallow_mouse_events(div().id("ctx-menu-backdrop").absolute().inset_0())
             .on_mouse_down(
                 MouseButton::Left,
@@ -11535,8 +11581,8 @@ fn file_cells(
                 div()
                     .id("ctx-menu-card-wrap")
                     .absolute()
-                    .left(menu.x)
-                    .top(menu.y),
+                    .left(px(clamped_x))
+                    .top(px(clamped_y)),
             )
             .child(card),
         )
@@ -12839,7 +12885,7 @@ impl Render for WeShellApp {
             root = root.child(self.render_host_delete_confirm(p, pending, cx));
         }
         if self.context_menu.is_some() {
-            root = root.child(self.render_context_menu(p, cx));
+            root = root.child(self.render_context_menu(p, window, cx));
         }
         if self.zoom_hud_at.is_some() {
             let is_default_size = (self.font_size_px - 13.5).abs() < 0.05;
