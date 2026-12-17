@@ -1,0 +1,237 @@
+name: Release
+
+# 发布流程：打版本标签 v*（如 v0.1.0）或在 Actions 页面手动点击 Run workflow →
+# CI 多平台打包（macOS arm64 / macOS x64 / Windows x64 / Linux x64）→
+# 推送 v* 标签时在 MikoYeah/WeShell 自动发布 Release → 客户端即可检测到更新。
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  guard:
+    name: 检查发布配置
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository (SHA-256 compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git clone --depth 1 --branch "${GITHUB_REF_NAME}" "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+      - name: 校验版本号一致性
+        run: |
+          set -euo pipefail
+          ver="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME#v}"
+            if [[ "$tag" != "$ver" ]]; then
+              echo "::error::标签 v$tag 与 Cargo.toml 的 version $ver 不一致，先改 Cargo.toml 再打标签。"
+              exit 1
+            fi
+            echo "发布配置 OK：${GITHUB_REPOSITORY} @ v$tag"
+          else
+            echo "手动触发构建 OK：${GITHUB_REPOSITORY} @ v$ver（仅上传构建产物，不创建 Release）"
+          fi
+
+  build:
+    name: 构建 ${{ matrix.asset }}
+    needs: guard
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            asset: weshell-macos-arm64.tar.gz
+            pkg: WeShell-macos-arm64.dmg
+            binary: weshell
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            asset: weshell-macos-x64.tar.gz
+            pkg: WeShell-macos-x64.dmg
+            binary: weshell
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: weshell-windows-x64.zip
+            pkg: WeShell-windows-x64.exe
+            binary: weshell.exe
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            asset: weshell-linux-x64.tar.gz
+            pkg: weshell-linux-amd64.deb
+            binary: weshell
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repository (SHA-256 compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git clone --depth 1 --branch "${GITHUB_REF_NAME}" "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+
+      - name: 安装 Linux 系统依赖（GPUI）
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config clang cmake \
+            libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev libasound2-dev libssl-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: 构建 release
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: 打包（macOS .app + .dmg + .tar.gz）
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          ver="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          mkdir -p dist staging dmg-root/WeShell.app/Contents/MacOS dmg-root/WeShell.app/Contents/Resources
+
+          # 1. Raw binary tarball for in-app auto-updater
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "staging/${{ matrix.binary }}"
+          chmod +x "staging/${{ matrix.binary }}"
+          tar -czf "dist/${{ matrix.asset }}" -C staging "${{ matrix.binary }}"
+
+          # 2. WeShell.app bundle with Info.plist and AppIcon.icns
+          cp "staging/${{ matrix.binary }}" "dmg-root/WeShell.app/Contents/MacOS/weshell"
+          cp "assets/AppIcon.icns" "dmg-root/WeShell.app/Contents/Resources/AppIcon.icns"
+          cat > "dmg-root/WeShell.app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>WeShell</string>
+            <key>CFBundleDisplayName</key>
+            <string>WeShell</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.mikoyeah.weshell</string>
+            <key>CFBundleVersion</key>
+            <string>${ver}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${ver}</string>
+            <key>CFBundleExecutable</key>
+            <string>weshell</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>13.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          # Ad-hoc sign so Gatekeeper treats the bundle consistently
+          codesign --force --deep --sign - "dmg-root/WeShell.app"
+
+          # 3. Drag-to-Applications DMG
+          ln -s /Applications dmg-root/Applications
+          hdiutil create -volname "WeShell ${ver}" -srcfolder dmg-root -ov -format UDZO "dist/${{ matrix.pkg }}"
+
+      - name: 打包（Linux .deb + .tar.gz）
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          ver="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          mkdir -p dist staging deb-root/DEBIAN deb-root/usr/bin deb-root/usr/share/applications deb-root/usr/share/icons/hicolor/512x512/apps
+
+          # 1. Raw binary tarball for in-app auto-updater
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "staging/${{ matrix.binary }}"
+          chmod +x "staging/${{ matrix.binary }}"
+          tar -czf "dist/${{ matrix.asset }}" -C staging "${{ matrix.binary }}"
+
+          # 2. Ubuntu / Debian .deb package with desktop entry and icon
+          cp "staging/${{ matrix.binary }}" "deb-root/usr/bin/weshell"
+          cp "assets/weshell.png" "deb-root/usr/share/icons/hicolor/512x512/apps/weshell.png"
+          cat > "deb-root/usr/share/applications/weshell.desktop" <<EOF
+          [Desktop Entry]
+          Name=WeShell
+          Comment=High-performance GPU-accelerated SSH & Terminal client
+          Exec=/usr/bin/weshell
+          Icon=weshell
+          Type=Application
+          Categories=System;TerminalEmulator;Network;
+          Terminal=false
+          EOF
+          cat > "deb-root/DEBIAN/control" <<EOF
+          Package: weshell
+          Version: ${ver}
+          Section: net
+          Priority: optional
+          Architecture: amd64
+          Maintainer: MikoYeah <zhizhi8899678@gmail.com>
+          Description: High-performance GPU-accelerated SSH & Terminal client built with Rust + GPUI
+          EOF
+          chmod 0755 deb-root/DEBIAN deb-root/usr/bin/weshell
+          chmod 0644 deb-root/DEBIAN/control deb-root/usr/share/applications/weshell.desktop deb-root/usr/share/icons/hicolor/512x512/apps/weshell.png
+          dpkg-deb --build deb-root "dist/${{ matrix.pkg }}"
+
+      - name: 打包（Windows .exe + .zip）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist, staging | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" "staging/${{ matrix.binary }}"
+          Copy-Item "staging/${{ matrix.binary }}" "dist/${{ matrix.pkg }}"
+          Compress-Archive -Path "staging/${{ matrix.binary }}" -DestinationPath "dist/${{ matrix.asset }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: 生成草稿 Release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 生成 SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          ls -la
+          sha256sum WeShell-* weshell-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: 发布 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: ${{ github.ref_name }}
+          name: WeShell ${{ github.ref_name }}
+          draft: false
+          generate_release_notes: true
+          files: |
+            dist/WeShell-macos-arm64.dmg
+            dist/WeShell-macos-x64.dmg
+            dist/WeShell-windows-x64.exe
+            dist/weshell-linux-amd64.deb
+            dist/weshell-macos-arm64.tar.gz
+            dist/weshell-macos-x64.tar.gz
+            dist/weshell-windows-x64.zip
+            dist/weshell-linux-x64.tar.gz
+            dist/SHA256SUMS.txt

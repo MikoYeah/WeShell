@@ -1,0 +1,29 @@
+[package]
+name = "weshell"
+version = "0.1.0"
+edition = "2024"
+authors = ["MikoYeah <zhizhi8899678@gmail.com>"]
+license = "MIT"
+repository = "https://github.com/MikoYeah/WeShell"
+description = "WeShell — High-performance GPU-accelerated SSH, SFTP & Terminal client built with Rust + GPUI"
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit"] }
+alacritty_terminal = "0.26.0"
+russh = "0.66.1"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+portable-pty = "0.9"
+dirs = "6"
+uuid = { version = "1", features = ["v4"] }
+time = { version = "0.3", features = ["local-offset"] }
+sha2 = "0.11"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"

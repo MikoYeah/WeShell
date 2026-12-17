@@ -1,0 +1,753 @@
+use crate::backend::TransferRecord;
+use crate::theme::{CursorStyle, IpDisplayMode, ThemeId};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    LocalShell,
+    Ssh,
+    Telnet,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PortForwardKind {
+    /// Local forward (`-L bind_port:target_host:target_port`)
+    Local,
+    /// Remote forward (`-R bind_port:target_host:target_port`)
+    Remote,
+    /// Dynamic SOCKS5 proxy (`-D bind_port`)
+    Dynamic,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortForwardRule {
+    pub kind: PortForwardKind,
+    pub bind_port: u16,
+    #[serde(default)]
+    pub target_host: String,
+    #[serde(default)]
+    pub target_port: u16,
+}
+
+impl PortForwardRule {
+    pub fn to_spec(&self) -> String {
+        match self.kind {
+            PortForwardKind::Local => {
+                format!("L:{}:{}:{}", self.bind_port, self.target_host, self.target_port)
+            }
+            PortForwardKind::Remote => {
+                format!("R:{}:{}:{}", self.bind_port, self.target_host, self.target_port)
+            }
+            PortForwardKind::Dynamic => format!("D:{}", self.bind_port),
+        }
+    }
+}
+
+/// Parse comma/whitespace-separated port-forward specs:
+/// - `L:8080:127.0.0.1:80` (local forward)
+/// - `R:9090:127.0.0.1:3000` (remote forward)
+/// - `D:1080` (dynamic SOCKS5)
+pub fn parse_port_forward_specs(input: &str) -> Vec<PortForwardRule> {
+    let mut out = Vec::new();
+    for raw in input.split([',', ';', '\n']).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let parts: Vec<&str> = raw.split(':').map(|s| s.trim()).collect();
+        match parts.as_slice() {
+            [kind_s, bind_s, host, tport_s] => {
+                let kind = match kind_s.to_ascii_uppercase().as_str() {
+                    "L" | "LOCAL" => Some(PortForwardKind::Local),
+                    "R" | "REMOTE" => Some(PortForwardKind::Remote),
+                    _ => None,
+                };
+                if let (Some(kind), Ok(bind_port), Ok(target_port)) =
+                    (kind, bind_s.parse::<u16>(), tport_s.parse::<u16>())
+                {
+                    if !host.is_empty() {
+                        out.push(PortForwardRule {
+                            kind,
+                            bind_port,
+                            target_host: (*host).to_string(),
+                            target_port,
+                        });
+                    }
+                }
+            }
+            [kind_s, bind_s] if matches!(kind_s.to_ascii_uppercase().as_str(), "D" | "DYNAMIC" | "SOCKS5") => {
+                if let Ok(bind_port) = bind_s.parse::<u16>() {
+                    out.push(PortForwardRule {
+                        kind: PortForwardKind::Dynamic,
+                        bind_port,
+                        target_host: String::new(),
+                        target_port: 0,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn format_port_forward_specs(rules: &[PortForwardRule]) -> String {
+    rules
+        .iter()
+        .map(PortForwardRule::to_spec)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HighlightColor {
+    Red,
+    Amber,
+    Green,
+    Blue,
+    Purple,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HighlightRule {
+    pub keyword: String,
+    pub color: HighlightColor,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn default_highlight_rules() -> Vec<HighlightRule> {
+    vec![
+        HighlightRule { keyword: "ERROR".into(), color: HighlightColor::Red, enabled: true },
+        HighlightRule { keyword: "FATAL".into(), color: HighlightColor::Red, enabled: true },
+        HighlightRule { keyword: "Exception".into(), color: HighlightColor::Red, enabled: true },
+        HighlightRule { keyword: "FAILED".into(), color: HighlightColor::Red, enabled: true },
+        HighlightRule { keyword: "WARN".into(), color: HighlightColor::Amber, enabled: true },
+        HighlightRule { keyword: "WARNING".into(), color: HighlightColor::Amber, enabled: true },
+        HighlightRule { keyword: "SUCCESS".into(), color: HighlightColor::Green, enabled: true },
+        HighlightRule { keyword: "READY".into(), color: HighlightColor::Green, enabled: true },
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMethod {
+    Password,
+    PrivateKey,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionProfile {
+    pub id: String,
+    pub name: String,
+    pub group: String,
+    pub kind: SessionKind,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub auth_method: AuthMethod,
+    pub password: Option<String>,
+    pub private_key_path: Option<String>,
+    /// Optional bastion/jump host (`name` of another saved profile, or `user@host[:port]`).
+    #[serde(default)]
+    pub proxy_jump: Option<String>,
+    /// Optional SSH port forwarding rules (`-L`, `-R`, `-D`).
+    #[serde(default)]
+    pub port_forwards: Vec<PortForwardRule>,
+}
+
+impl SessionProfile {
+    pub fn local_default() -> Self {
+        Self {
+            id: "local-zsh".to_string(),
+            name: "本地终端 (Zsh)".to_string(),
+            group: "本地".to_string(),
+            kind: SessionKind::LocalShell,
+            host: "localhost".to_string(),
+            port: 0,
+            username: std::env::var("USER").unwrap_or_else(|_| "user".to_string()),
+            auth_method: AuthMethod::Password,
+            password: None,
+            private_key_path: None,
+            proxy_jump: None,
+            port_forwards: Vec::new(),
+        }
+    }
+
+    pub fn new_ssh(
+        name: impl Into<String>,
+        group: impl Into<String>,
+        host: impl Into<String>,
+        port: u16,
+        username: impl Into<String>,
+        auth_method: AuthMethod,
+        password: Option<String>,
+        private_key_path: Option<String>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: name.into(),
+            group: group.into(),
+            kind: SessionKind::Ssh,
+            host: host.into(),
+            port,
+            username: username.into(),
+            auth_method,
+            password,
+            private_key_path,
+            proxy_jump: None,
+            port_forwards: Vec::new(),
+        }
+    }
+}
+
+pub fn format_host(host: &str, mask: bool) -> String {
+    if !mask {
+        return host.to_string();
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok()) {
+        format!("{}.{}.*.*", parts[0], parts[1])
+    } else {
+        host.to_string()
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join("weshell").join("sessions.json")
+}
+
+/// Where the file manager / drawer docks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrawerPosition {
+    Right,
+    Bottom,
+}
+
+impl Default for DrawerPosition {
+    fn default() -> Self {
+        DrawerPosition::Right
+    }
+}
+
+/// App preferences (theme, font, drawer, …). Stored next to the session
+/// config as `preferences.json`; a missing file or missing fields fall
+/// back to the defaults below, so old installs keep working.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub theme: ThemeId,
+    pub font_size_px: f32,
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
+    pub cursor_style: CursorStyle,
+    pub ip_mode: IpDisplayMode,
+    pub show_local_files: bool,
+    pub drawer_position: DrawerPosition,
+    /// Download target directory. `Some("~/Downloads")` by default;
+    /// `None` means "ask every time" (a folder picker pops up on each
+    /// download). Stored as entered (a leading `~` is expanded on use).
+    #[serde(default = "default_download_dir")]
+    pub download_dir: Option<String>,
+    /// Keyword highlight sets (ERROR / WARN / SUCCESS …) in terminal output.
+    #[serde(default = "default_true")]
+    pub highlight_enabled: bool,
+    #[serde(default = "default_highlight_rules")]
+    pub highlight_rules: Vec<HighlightRule>,
+    /// Automatically record session output to `weshell/logs/`.
+    #[serde(default)]
+    pub session_logging: bool,
+    /// Reject SSH connections if a previously trusted host key changes (MITM protection).
+    #[serde(default = "default_true")]
+    pub strict_host_key: bool,
+}
+
+fn default_font_family() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        "Menlo".to_string()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Consolas".to_string()
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        "DejaVu Sans Mono".to_string()
+    }
+}
+
+fn default_download_dir() -> Option<String> {
+    Some("~/Downloads".to_string())
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            theme: ThemeId::MacOsLight,
+            font_size_px: 13.5,
+            font_family: default_font_family(),
+            cursor_style: CursorStyle::Beam,
+            ip_mode: IpDisplayMode::Masked,
+            show_local_files: true,
+            drawer_position: DrawerPosition::Right,
+            download_dir: default_download_dir(),
+            highlight_enabled: true,
+            highlight_rules: default_highlight_rules(),
+            session_logging: false,
+            strict_host_key: true,
+        }
+    }
+}
+
+pub fn preferences_path() -> PathBuf {
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join("weshell").join("preferences.json")
+}
+
+pub fn load_preferences() -> Preferences {
+    match fs::read_to_string(preferences_path()) {
+        Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
+        Err(_) => Preferences::default(),
+    }
+}
+
+pub fn save_preferences(prefs: &Preferences) -> anyhow::Result<()> {
+    let path = preferences_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(prefs)?;
+    fs::write(path, json)?;
+    Ok(())
+}
+
+/// Transfer history lives next to the session config (same directory,
+/// separate file so the session format is untouched).
+pub fn transfer_history_path() -> PathBuf {
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join("weshell").join("transfers.json")
+}
+
+pub fn load_transfer_history() -> Vec<TransferRecord> {
+    match fs::read_to_string(transfer_history_path()) {
+        Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
+pub fn save_transfer_history(records: &[TransferRecord]) -> anyhow::Result<()> {
+    let path = transfer_history_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(records)?;
+    fs::write(path, json)?;
+    Ok(())
+}
+
+fn matches_pattern(alias: &str, pattern: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        return alias.starts_with(prefix);
+    }
+    if let Some(suffix) = pattern.strip_prefix('*') {
+        return alias.ends_with(suffix);
+    }
+    alias == pattern
+}
+
+pub fn import_ssh_config() -> Vec<SessionProfile> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let ssh_cfg = home.join(".ssh").join("config");
+    let Ok(content) = fs::read_to_string(ssh_cfg) else {
+        return Vec::new();
+    };
+
+    #[derive(Default, Clone)]
+    struct Block {
+        patterns: Vec<String>,
+        hostname: Option<String>,
+        port: Option<u16>,
+        user: Option<String>,
+        identity_file: Option<String>,
+        proxy_jump: Option<String>,
+    }
+
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut current: Option<Block> = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(2, |c: char| c.is_whitespace() || c == '=');
+        let key = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        let val = parts
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"')
+            .to_string();
+        if val.is_empty() {
+            continue;
+        }
+
+        if key == "host" {
+            if let Some(b) = current.take() {
+                blocks.push(b);
+            }
+            let patterns = val.split_whitespace().map(|s| s.to_string()).collect();
+            current = Some(Block {
+                patterns,
+                ..Default::default()
+            });
+        } else if let Some(ref mut b) = current {
+            match key.as_str() {
+                "hostname" => b.hostname = Some(val),
+                "port" => {
+                    if let Ok(p) = val.parse::<u16>() {
+                        b.port = Some(p);
+                    }
+                }
+                "user" => b.user = Some(val),
+                "identityfile" => b.identity_file = Some(val),
+                "proxyjump" => b.proxy_jump = Some(val),
+                _ => {}
+            }
+        }
+    }
+    if let Some(b) = current {
+        blocks.push(b);
+    }
+
+    let mut aliases: Vec<String> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for b in &blocks {
+        for p in &b.patterns {
+            if !p.contains('*') && !p.contains('?') && seen.insert(p.clone()) {
+                aliases.push(p.clone());
+            }
+        }
+    }
+
+    let default_user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
+    let mut out = Vec::new();
+
+    for alias in aliases {
+        let mut hostname: Option<String> = None;
+        let mut port: Option<u16> = None;
+        let mut user: Option<String> = None;
+        let mut identity_file: Option<String> = None;
+        let mut proxy_jump: Option<String> = None;
+
+        // OpenSSH rule: first matching value wins across all matching Host blocks
+        for b in &blocks {
+            if b.patterns.iter().any(|p| matches_pattern(&alias, p)) {
+                if hostname.is_none() {
+                    hostname = b.hostname.clone();
+                }
+                if port.is_none() {
+                    port = b.port;
+                }
+                if user.is_none() {
+                    user = b.user.clone();
+                }
+                if identity_file.is_none() {
+                    identity_file = b.identity_file.clone();
+                }
+                if proxy_jump.is_none() {
+                    proxy_jump = b.proxy_jump.clone();
+                }
+            }
+        }
+
+        let target_host = hostname.unwrap_or_else(|| alias.clone());
+        let target_user = user.unwrap_or_else(|| default_user.clone());
+        let key_path = identity_file.or_else(|| Some("~/.ssh/id_ed25519".to_string()));
+
+        out.push(SessionProfile {
+            id: format!("sshcfg-{alias}"),
+            name: alias,
+            group: "SSH Config 导入".to_string(),
+            kind: SessionKind::Ssh,
+            host: target_host,
+            port: port.unwrap_or(22),
+            username: target_user,
+            auth_method: AuthMethod::PrivateKey,
+            password: None,
+            private_key_path: key_path,
+            proxy_jump,
+            port_forwards: Vec::new(),
+        });
+    }
+
+    out
+}
+
+const KEYCHAIN_SERVICE: &str = "com.mikoyeah.weshell.ssh";
+
+/// Derive a machine-local keystream using SHA-256 so stored passwords are
+/// never written in plaintext even on platforms without macOS Keychain.
+fn vault_xor(profile_id: &str, data: &[u8]) -> Vec<u8> {
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "weshell".to_string());
+    let home = dirs::home_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(data.len());
+    let mut counter: u32 = 0;
+    while out.len() < data.len() {
+        let mut h = Sha256::new();
+        h.update(b"weshell-vault-v1:");
+        h.update(user.as_bytes());
+        h.update(b":");
+        h.update(home.as_bytes());
+        h.update(b":");
+        h.update(profile_id.as_bytes());
+        h.update(counter.to_le_bytes());
+        let block = h.finalize();
+        for &b in &block {
+            if out.len() == data.len() {
+                break;
+            }
+            out.push(data[out.len()] ^ b);
+        }
+        counter = counter.wrapping_add(1);
+    }
+    out
+}
+
+fn encrypt_password(profile_id: &str, plain: &str) -> String {
+    let cipher = vault_xor(profile_id, plain.as_bytes());
+    let hex: String = cipher.iter().map(|b| format!("{b:02x}")).collect();
+    format!("enc:v1:{hex}")
+}
+
+fn decrypt_password(profile_id: &str, stored: &str) -> String {
+    let Some(hex) = stored.strip_prefix("enc:v1:") else {
+        return stored.to_string();
+    };
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .filter_map(|i| hex.get(i..i + 2).and_then(|s| u8::from_str_radix(s, 16).ok()))
+        .collect();
+    let plain = vault_xor(profile_id, &bytes);
+    String::from_utf8(plain).unwrap_or_default()
+}
+
+#[cfg(target_os = "macos")]
+fn keychain_set(profile_id: &str, password: &str) -> bool {
+    std::process::Command::new("/usr/bin/security")
+        .args([
+            "add-generic-password",
+            "-U",
+            "-s",
+            KEYCHAIN_SERVICE,
+            "-a",
+            profile_id,
+            "-w",
+            password,
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn keychain_get(profile_id: &str) -> Option<String> {
+    let out = std::process::Command::new("/usr/bin/security")
+        .args([
+            "find-generic-password",
+            "-s",
+            KEYCHAIN_SERVICE,
+            "-a",
+            profile_id,
+            "-w",
+        ])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub fn delete_profile_secret(profile_id: &str) {
+    let _ = std::process::Command::new("/usr/bin/security")
+        .args([
+            "delete-generic-password",
+            "-s",
+            KEYCHAIN_SERVICE,
+            "-a",
+            profile_id,
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn delete_profile_secret(_profile_id: &str) {}
+
+pub fn session_logs_dir() -> PathBuf {
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join("weshell").join("logs")
+}
+
+pub fn known_hosts_path() -> PathBuf {
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join("weshell").join("known_hosts.json")
+}
+
+pub fn load_known_hosts() -> BTreeMap<String, String> {
+    match fs::read_to_string(known_hosts_path()) {
+        Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
+        Err(_) => BTreeMap::new(),
+    }
+}
+
+pub fn save_known_hosts(map: &BTreeMap<String, String>) -> anyhow::Result<()> {
+    let path = known_hosts_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, serde_json::to_string_pretty(map)?)?;
+    Ok(())
+}
+
+pub fn clear_known_hosts() -> anyhow::Result<()> {
+    save_known_hosts(&BTreeMap::new())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostKeyCheck {
+    /// Previously trusted and matches.
+    Trusted,
+    /// First time seeing this host (TOFU) — recorded automatically.
+    NewlyTrusted,
+    /// Fingerprint changed! Contains `(expected, received)`.
+    Changed { expected: String, received: String },
+}
+
+pub fn verify_or_trust_host_key(
+    host: &str,
+    port: u16,
+    fingerprint: &str,
+    strict: bool,
+) -> HostKeyCheck {
+    let key = format!("{host}:{port}");
+    let mut map = load_known_hosts();
+    match map.get(&key) {
+        Some(existing) if existing == fingerprint => HostKeyCheck::Trusted,
+        Some(existing) => {
+            if !strict {
+                map.insert(key, fingerprint.to_string());
+                let _ = save_known_hosts(&map);
+                HostKeyCheck::NewlyTrusted
+            } else {
+                HostKeyCheck::Changed {
+                    expected: existing.clone(),
+                    received: fingerprint.to_string(),
+                }
+            }
+        }
+        None => {
+            map.insert(key, fingerprint.to_string());
+            let _ = save_known_hosts(&map);
+            HostKeyCheck::NewlyTrusted
+        }
+    }
+}
+
+pub fn load_profiles() -> Vec<SessionProfile> {
+    let path = config_path();
+    let mut profiles = if let Ok(content) = fs::read_to_string(&path) {
+        serde_json::from_str::<Vec<SessionProfile>>(&content).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    // Hydrate secrets from macOS Keychain or encrypted vault blobs.
+    for p in &mut profiles {
+        if let Some(raw) = p.password.clone() {
+            if raw == "__keychain__" {
+                #[cfg(target_os = "macos")]
+                {
+                    p.password = keychain_get(&p.id);
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    p.password = None;
+                }
+            } else if raw.starts_with("enc:v1:") {
+                p.password = Some(decrypt_password(&p.id, &raw));
+            }
+        }
+    }
+
+    if profiles.is_empty() {
+        let imported = import_ssh_config();
+        if !imported.is_empty() {
+            profiles = imported;
+        } else {
+            profiles.push(SessionProfile::local_default());
+        }
+        let _ = save_profiles(&profiles);
+    }
+
+    profiles
+}
+
+pub fn save_profiles(profiles: &[SessionProfile]) -> anyhow::Result<()> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut sanitized: Vec<SessionProfile> = profiles.to_vec();
+    for p in &mut sanitized {
+        if let Some(pwd) = p.password.clone() {
+            if !pwd.is_empty() && pwd != "__keychain__" && !pwd.starts_with("enc:v1:") {
+                #[cfg(target_os = "macos")]
+                {
+                    if keychain_set(&p.id, &pwd) {
+                        p.password = Some("__keychain__".to_string());
+                    } else {
+                        p.password = Some(encrypt_password(&p.id, &pwd));
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    p.password = Some(encrypt_password(&p.id, &pwd));
+                }
+            }
+        }
+    }
+    let json = serde_json::to_string_pretty(&sanitized)?;
+    fs::write(path, json)?;
+    Ok(())
+}
