@@ -2960,7 +2960,7 @@ impl WeShellApp {
         self.ime.clear_all();
         if let Some(group) = self.tabs.get_mut(tab_idx) {
             let old_root = std::mem::replace(&mut group.root, PaneNode::Empty);
-            let (remaining, removed) = old_root.remove_leaf(from_id);
+            let (remaining, removed) = old_root.take_leaf(from_id);
             match (remaining, removed) {
                 (Some(mut rest), Some(moved)) => {
                     if let Some(orphan) = rest.split_leaf(to_id, dir, moved, new_first) {
