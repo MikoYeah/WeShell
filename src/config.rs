@@ -775,7 +775,7 @@ pub struct UserSnippet {
 
 pub fn default_snippets() -> Vec<UserSnippet> {
     let presets: &[(&str, &str)] = &[
-        ("查看系统资源 (top)", "top -l 1 | head -n 20\n"),
+        ("查看系统资源 (top)", "top\n"),
         ("磁盘使用情况", "df -h\n"),
         ("内存与负载", "uptime && free -h 2>/dev/null || vm_stat\n"),
         ("监听端口列表", "ss -tulnp 2>/dev/null || lsof -iTCP -sTCP:LISTEN -P -n\n"),

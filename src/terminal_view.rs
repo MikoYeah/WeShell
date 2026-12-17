@@ -1137,11 +1137,16 @@ pub fn paste_clipboard_to_tab(tab: &mut TerminalTab, text: &str) {
     if text.is_empty() {
         return;
     }
-    let bracketed = tab
-        .engine
-        .lock()
-        .map(|e| e.snapshot(ThemeId::MacOsLight).bracketed_paste)
-        .unwrap_or(false);
+    // Only wrap multi-line pastes in bracketed paste sequences so bash/zsh
+    // won't accidentally execute embedded newlines; single-line pastes go
+    // through cleanly without triggering bash's reverse-video highlight box.
+    let is_multiline = text.contains('\n') || text.contains('\r');
+    let bracketed = is_multiline
+        && tab
+            .engine
+            .lock()
+            .map(|e| e.snapshot(ThemeId::MacOsLight).bracketed_paste)
+            .unwrap_or(false);
     if bracketed {
         let mut payload = b"\x1b[200~".to_vec();
         payload.extend_from_slice(text.as_bytes());
