@@ -330,6 +330,7 @@ pub struct TerminalCanvasElement {
     /// terminal rhythm): the cursor is only painted while this is
     /// true and the pane is focused. Unfocused panes keep their
     /// constant outline cursor.
+    #[allow(dead_code)]
     pub cursor_blink_on: bool,
     /// The app entity, so `paint` can register the app's
     /// `EntityInputHandler` (IME) with this canvas' bounds.

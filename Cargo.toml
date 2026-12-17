@@ -21,6 +21,9 @@ dirs = "6"
 uuid = { version = "1", features = ["v4"] }
 time = { version = "0.3", features = ["local-offset"] }
 sha2 = "0.11"
+serial2 = "0.2"
+aes-gcm = "0.11"
+base64 = "0.22"
 
 [profile.release]
 strip = true

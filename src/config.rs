@@ -13,6 +13,12 @@ pub enum SessionKind {
     LocalShell,
     Ssh,
     Telnet,
+    Serial,
+    Mosh,
+}
+
+fn default_baud_rate() -> u32 {
+    115200
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -162,6 +168,9 @@ pub struct SessionProfile {
     /// Optional SSH port forwarding rules (`-L`, `-R`, `-D`).
     #[serde(default)]
     pub port_forwards: Vec<PortForwardRule>,
+    /// Serial port baud rate (only used when `kind == SessionKind::Serial`).
+    #[serde(default = "default_baud_rate")]
+    pub baud_rate: u32,
 }
 
 impl SessionProfile {
@@ -179,6 +188,7 @@ impl SessionProfile {
             private_key_path: None,
             proxy_jump: None,
             port_forwards: Vec::new(),
+            baud_rate: default_baud_rate(),
         }
     }
 
@@ -205,6 +215,7 @@ impl SessionProfile {
             private_key_path,
             proxy_jump: None,
             port_forwards: Vec::new(),
+            baud_rate: default_baud_rate(),
         }
     }
 }
@@ -494,6 +505,7 @@ pub fn import_ssh_config() -> Vec<SessionProfile> {
             private_key_path: key_path,
             proxy_jump,
             port_forwards: Vec::new(),
+            baud_rate: default_baud_rate(),
         });
     }
 
@@ -750,4 +762,204 @@ pub fn save_profiles(profiles: &[SessionProfile]) -> anyhow::Result<()> {
     let json = serde_json::to_string_pretty(&sanitized)?;
     fs::write(path, json)?;
     Ok(())
+}
+
+/// User-customizable command snippet persisted in `snippets.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserSnippet {
+    pub id: String,
+    pub title: String,
+    pub command: String,
+}
+
+pub fn default_snippets() -> Vec<UserSnippet> {
+    let presets: &[(&str, &str)] = &[
+        ("查看系统资源 (top)", "top -l 1 | head -n 20\n"),
+        ("磁盘使用情况", "df -h\n"),
+        ("内存与负载", "uptime && free -h 2>/dev/null || vm_stat\n"),
+        ("监听端口列表", "ss -tulnp 2>/dev/null || lsof -iTCP -sTCP:LISTEN -P -n\n"),
+        ("Docker 容器状态", "docker ps --format 'table {{.Names}}\\t{{.Status}}\\t{{.Ports}}'\n"),
+        ("最近系统日志", "journalctl -n 50 --no-pager 2>/dev/null || tail -n 50 /var/log/syslog\n"),
+        ("Nginx 测试并重载", "nginx -t && systemctl reload nginx\n"),
+        ("列出当前目录", "ls -lah\n"),
+    ];
+    presets
+        .iter()
+        .enumerate()
+        .map(|(i, (title, cmd))| UserSnippet {
+            id: format!("builtin-{i}"),
+            title: (*title).to_string(),
+            command: (*cmd).to_string(),
+        })
+        .collect()
+}
+
+pub fn snippets_path() -> PathBuf {
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join("weshell").join("snippets.json")
+}
+
+pub fn load_snippets() -> Vec<UserSnippet> {
+    match fs::read_to_string(snippets_path()) {
+        Ok(content) => serde_json::from_str::<Vec<UserSnippet>>(&content)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(default_snippets),
+        Err(_) => default_snippets(),
+    }
+}
+
+pub fn save_snippets(snippets: &[UserSnippet]) -> anyhow::Result<()> {
+    let path = snippets_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(snippets)?;
+    fs::write(path, json)?;
+    Ok(())
+}
+
+/// Encrypted cross-device config sync bundle (AES-256-GCM + iterated SHA-256 KDF).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncBundle {
+    pub version: u32,
+    pub profiles: Vec<SessionProfile>,
+    pub preferences: Preferences,
+    pub snippets: Vec<UserSnippet>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EncryptedSyncEnvelope {
+    format: String,
+    salt_b64: String,
+    nonce_b64: String,
+    ciphertext_b64: String,
+}
+
+fn derive_sync_key(passphrase: &str, salt: &[u8; 16]) -> [u8; 32] {
+    let mut hash = {
+        let mut h = Sha256::new();
+        h.update(b"weshell-sync-v1:");
+        h.update(salt);
+        h.update(passphrase.as_bytes());
+        let d = h.finalize();
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&d);
+        arr
+    };
+    for _ in 0..100_000u32 {
+        let mut h = Sha256::new();
+        h.update(&hash);
+        h.update(salt);
+        let d = h.finalize();
+        hash.copy_from_slice(&d);
+    }
+    hash
+}
+
+pub fn export_encrypted_sync_bundle(
+    bundle: &SyncBundle,
+    passphrase: &str,
+) -> anyhow::Result<String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    use base64::Engine as _;
+
+    if passphrase.is_empty() {
+        anyhow::bail!("加密口令不能为空");
+    }
+    let salt: [u8; 16] = *Uuid::new_v4().as_bytes();
+    let nonce_uuid = Uuid::new_v4();
+    let mut nonce_bytes = [0u8; 12];
+    nonce_bytes.copy_from_slice(&nonce_uuid.as_bytes()[..12]);
+
+    let key_bytes = derive_sync_key(passphrase, &salt);
+    let cipher = Aes256Gcm::new_from_slice(&key_bytes)
+        .map_err(|_| anyhow::anyhow!("初始化加密器失败"))?;
+    let plaintext = serde_json::to_vec(bundle)?;
+    let ciphertext = cipher
+        .encrypt(&Nonce::from(nonce_bytes), plaintext.as_ref())
+        .map_err(|_| anyhow::anyhow!("AES-256-GCM 加密失败"))?;
+
+    let env = EncryptedSyncEnvelope {
+        format: "weshell-sync-v1".to_string(),
+        salt_b64: base64::engine::general_purpose::STANDARD.encode(salt),
+        nonce_b64: base64::engine::general_purpose::STANDARD.encode(nonce_bytes),
+        ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(ciphertext),
+    };
+    Ok(serde_json::to_string_pretty(&env)?)
+}
+
+pub fn import_encrypted_sync_bundle(
+    encoded: &str,
+    passphrase: &str,
+) -> anyhow::Result<SyncBundle> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    use base64::Engine as _;
+
+    let env: EncryptedSyncEnvelope = serde_json::from_str(encoded)?;
+    if env.format != "weshell-sync-v1" {
+        anyhow::bail!("不支持的同步包格式：{}", env.format);
+    }
+    let salt_vec = base64::engine::general_purpose::STANDARD.decode(&env.salt_b64)?;
+    let nonce_vec = base64::engine::general_purpose::STANDARD.decode(&env.nonce_b64)?;
+    let ct_vec = base64::engine::general_purpose::STANDARD.decode(&env.ciphertext_b64)?;
+    if salt_vec.len() != 16 || nonce_vec.len() != 12 {
+        anyhow::bail!("同步包元数据损坏");
+    }
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&salt_vec);
+    let key_bytes = derive_sync_key(passphrase, &salt);
+    let cipher = Aes256Gcm::new_from_slice(&key_bytes)
+        .map_err(|_| anyhow::anyhow!("初始化解密器失败"))?;
+    let mut nonce_arr = [0u8; 12];
+    nonce_arr.copy_from_slice(&nonce_vec);
+    let plaintext = cipher
+        .decrypt(&Nonce::from(nonce_arr), ct_vec.as_ref())
+        .map_err(|_| anyhow::anyhow!("解密失败：口令错误或文件已篡改"))?;
+    let bundle: SyncBundle = serde_json::from_slice(&plaintext)?;
+    Ok(bundle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serial_and_mosh_session_kinds_round_trip() {
+        let mut p = SessionProfile::local_default();
+        p.kind = SessionKind::Serial;
+        p.host = "/dev/cu.usbserial-0001".into();
+        p.baud_rate = 115200;
+        let json = serde_json::to_string(&p).unwrap();
+        let parsed: SessionProfile = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.kind, SessionKind::Serial);
+        assert_eq!(parsed.baud_rate, 115200);
+
+        p.kind = SessionKind::Mosh;
+        let json2 = serde_json::to_string(&p).unwrap();
+        let parsed2: SessionProfile = serde_json::from_str(&json2).unwrap();
+        assert_eq!(parsed2.kind, SessionKind::Mosh);
+    }
+
+    #[test]
+    fn encrypted_sync_bundle_round_trip_and_wrong_passphrase() {
+        let bundle = SyncBundle {
+            version: 1,
+            profiles: vec![SessionProfile::local_default()],
+            preferences: Preferences::default(),
+            snippets: default_snippets(),
+        };
+        let enc = export_encrypted_sync_bundle(&bundle, "s3cr3t-pass").unwrap();
+        assert!(enc.contains("weshell-sync-v1"));
+        assert!(!enc.contains("local-zsh"));
+
+        let dec = import_encrypted_sync_bundle(&enc, "s3cr3t-pass").unwrap();
+        assert_eq!(dec.profiles.len(), 1);
+        assert_eq!(dec.profiles[0].id, "local-zsh");
+        assert_eq!(dec.snippets.len(), bundle.snippets.len());
+
+        assert!(import_encrypted_sync_bundle(&enc, "wrong-pass").is_err());
+    }
 }

@@ -49,6 +49,7 @@ pub struct AppTheme {
     pub accent_soft: Hsla,
     pub accent_border: Hsla,
     pub on_accent: Hsla,
+    #[allow(dead_code)]
     pub term_bg_u32: u32,
 }
 

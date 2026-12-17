@@ -10,16 +10,16 @@ mod theme;
 mod update;
 
 use backend::{
-    spawn_fetch_stats, spawn_sftp_download, spawn_sftp_list, spawn_sftp_mkdir, spawn_sftp_remove,
-    spawn_sftp_upload, RemoteEntry, ServerStats, TransferControl, TransferDirection,
-    TransferProgress, TransferRecord, TransferState,
+    spawn_fetch_stats, spawn_sftp_download, spawn_sftp_edit_remote, spawn_sftp_list,
+    spawn_sftp_mkdir, spawn_sftp_remove, spawn_sftp_upload, RemoteEntry, ServerStats,
+    TransferControl, TransferDirection, TransferProgress, TransferRecord, TransferState,
 };
 use config::{
     clear_known_hosts, delete_profile_secret, format_host, format_port_forward_specs,
-    import_ssh_config, load_known_hosts, load_preferences, load_profiles, load_transfer_history,
-    parse_port_forward_specs, save_preferences, save_profiles, save_transfer_history,
-    session_logs_dir, AuthMethod, DrawerPosition, HighlightRule, Preferences, SessionKind,
-    SessionProfile,
+    import_ssh_config, load_known_hosts, load_preferences, load_profiles, load_snippets,
+    load_transfer_history, parse_port_forward_specs, save_preferences, save_profiles,
+    save_snippets, save_transfer_history, session_logs_dir, AuthMethod, DrawerPosition,
+    HighlightRule, Preferences, SessionKind, SessionProfile, UserSnippet,
 };
 use gpui::{
     div, point, prelude::*, px, rgba, size, svg, AnimationExt, App,
@@ -652,6 +652,8 @@ enum ActiveField {
     RenameHost,
     NewFolder,
     DownloadDir,
+    SnippetTitle,
+    SnippetCommand,
 }
 
 /// Sections of the settings sheet (sidebar navigation).
@@ -1281,6 +1283,7 @@ struct SftpState {
     upload_local_path: String,
     list_rx: Option<Receiver<anyhow::Result<(String, Vec<RemoteEntry>)>>>,
     op_rx: Option<Receiver<anyhow::Result<String>>>,
+    edit_rxs: Vec<Receiver<anyhow::Result<String>>>,
     /// Remote home directory, learned from the first listing (the shell
     /// reports `pwd`); used to expand `~` from the prompt so the cd-sync
     /// comparison never flip-flops between `~` and `/home/<user>`.
@@ -1341,6 +1344,7 @@ impl Default for SftpState {
             upload_local_path: String::new(),
             list_rx: None,
             op_rx: None,
+            edit_rxs: Vec::new(),
             remote_home: None,
             list_in_flight: None,
             list_started_at: None,
@@ -1381,6 +1385,10 @@ impl Default for MonitorState {
 
 pub(crate) struct WeShellApp {
     profiles: Vec<SessionProfile>,
+    snippets: Vec<UserSnippet>,
+    new_snippet_open: bool,
+    new_snippet_title: String,
+    new_snippet_cmd: String,
     tabs: Vec<TabGroup>,
     active_tab: usize,
     sidebar_open: bool,
@@ -1468,15 +1476,6 @@ pub(crate) struct WeShellApp {
     /// (Pane id, edge zone) currently hovered by a tab drag (split target).
     tab_drop_target: Option<(String, DropZone)>,
 }
-
-const SNIPPETS: &[(&str, &str)] = &[
-    ("查看磁盘空间", "df -h\n"),
-    ("查看内存使用", "free -h || vm_stat\n"),
-    ("查看监听端口", "ss -tulpn || lsof -i -P -n\n"),
-    ("Docker 容器", "docker ps -a\n"),
-    ("系统负载 Top", "top\n"),
-    ("查看最近日志", "tail -n 100 -f /var/log/syslog\n"),
-];
 
 fn human_size(bytes: u64) -> String {
     if bytes < 1024 {
@@ -1794,6 +1793,10 @@ impl WeShellApp {
 
         let app = Self {
             profiles,
+            snippets: load_snippets(),
+            new_snippet_open: false,
+            new_snippet_title: String::new(),
+            new_snippet_cmd: String::new(),
             tabs: Vec::new(),
             active_tab: 0,
             sidebar_open: true,
@@ -2006,6 +2009,22 @@ impl WeShellApp {
                         any_changed = true;
                     }
                     _ => {}
+                }
+
+                // Drain live remote-edit watchers (auto-upload notifications).
+                let mut edit_toasts: Vec<String> = Vec::new();
+                app.sftp.edit_rxs.retain(|rx| loop {
+                    match rx.try_recv() {
+                        Ok(Ok(msg)) => edit_toasts.push(msg),
+                        Ok(Err(e)) => edit_toasts.push(format!("{e}")),
+                        Err(TryRecvError::Empty) => return true,
+                        Err(TryRecvError::Disconnected) => return false,
+                    }
+                });
+                for msg in edit_toasts {
+                    app.sftp.status_msg = Some(msg.clone());
+                    app.show_toast(msg);
+                    any_changed = true;
                 }
 
                 // Drain SFTP transfer progress
@@ -3189,6 +3208,8 @@ impl WeShellApp {
                 SessionKind::LocalShell => "local zsh".to_string(),
                 SessionKind::Ssh => format!("{}@{}", item.username, item.host),
                 SessionKind::Telnet => format!("telnet://{}:{}", item.host, item.port),
+                SessionKind::Serial => format!("serial://{} @ {}", item.host, item.baud_rate),
+                SessionKind::Mosh => format!("mosh://{}@{}", item.username, item.host),
             }),
             IpDisplayMode::Masked => Some(match item.kind {
                 SessionKind::LocalShell => "local zsh".to_string(),
@@ -3197,6 +3218,10 @@ impl WeShellApp {
                 }
                 SessionKind::Telnet => {
                     format!("telnet://{}:{}", format_host(&item.host, true), item.port)
+                }
+                SessionKind::Serial => format!("serial://{} @ {}", item.host, item.baud_rate),
+                SessionKind::Mosh => {
+                    format!("mosh://{}@{}", item.username, format_host(&item.host, true))
                 }
             }),
         }
@@ -3355,22 +3380,28 @@ impl WeShellApp {
         if host.is_empty() {
             return;
         }
-        let default_port = if self.ssh_form.kind == SessionKind::Telnet {
-            23
-        } else {
-            22
+        let default_port = match self.ssh_form.kind {
+            SessionKind::Telnet => 23,
+            SessionKind::Serial => 0,
+            _ => 22,
         };
         let port = self.ssh_form.port.trim().parse::<u16>().unwrap_or(default_port);
+        let baud_rate = if self.ssh_form.kind == SessionKind::Serial {
+            self.ssh_form.port.trim().parse::<u32>().unwrap_or(115200)
+        } else {
+            115200
+        };
         let user = if self.ssh_form.user.trim().is_empty() {
             "root".to_string()
         } else {
             self.ssh_form.user.trim().to_string()
         };
         let name = if self.ssh_form.name.trim().is_empty() {
-            if self.ssh_form.kind == SessionKind::Telnet {
-                format!("telnet:{host}")
-            } else {
-                format!("{user}@{host}")
+            match self.ssh_form.kind {
+                SessionKind::Telnet => format!("telnet:{host}"),
+                SessionKind::Serial => format!("serial:{host}"),
+                SessionKind::Mosh => format!("mosh:{user}@{host}"),
+                _ => format!("{user}@{host}"),
             }
         } else {
             self.ssh_form.name.trim().to_string()
@@ -3402,6 +3433,7 @@ impl WeShellApp {
                 prof.password = pwd;
                 prof.proxy_jump = proxy_jump;
                 prof.port_forwards = port_forwards;
+                prof.baud_rate = baud_rate;
                 let _ = save_profiles(&self.profiles);
                 self.show_toast("已更新主机配置".to_string());
             }
@@ -3412,10 +3444,11 @@ impl WeShellApp {
 
         let mut profile = SessionProfile::new_ssh(
             name,
-            if self.ssh_form.kind == SessionKind::Telnet {
-                "Telnet 会话"
-            } else {
-                "SSH 会话"
+            match self.ssh_form.kind {
+                SessionKind::Telnet => "Telnet 会话",
+                SessionKind::Serial => "串口设备",
+                SessionKind::Mosh => "Mosh 会话",
+                _ => "SSH 会话",
             },
             host,
             port,
@@ -3427,6 +3460,7 @@ impl WeShellApp {
         profile.kind = self.ssh_form.kind.clone();
         profile.proxy_jump = proxy_jump;
         profile.port_forwards = port_forwards;
+        profile.baud_rate = baud_rate;
         self.profiles.push(profile.clone());
         let _ = save_profiles(&self.profiles);
         self.open_profile(profile);
@@ -3518,6 +3552,8 @@ impl WeShellApp {
             ActiveField::RenameHost => &self.renaming_host_text,
             ActiveField::NewFolder => &self.new_folder_name,
             ActiveField::DownloadDir => &self.download_dir_text,
+            ActiveField::SnippetTitle => &self.new_snippet_title,
+            ActiveField::SnippetCommand => &self.new_snippet_cmd,
         })
     }
 
@@ -3543,6 +3579,8 @@ impl WeShellApp {
             ActiveField::RenameHost => &mut self.renaming_host_text,
             ActiveField::NewFolder => &mut self.new_folder_name,
             ActiveField::DownloadDir => &mut self.download_dir_text,
+            ActiveField::SnippetTitle => &mut self.new_snippet_title,
+            ActiveField::SnippetCommand => &mut self.new_snippet_cmd,
         })
     }
 
@@ -3573,6 +3611,8 @@ impl WeShellApp {
                     ActiveField::RenameHost => &mut self.renaming_host_text,
                     ActiveField::NewFolder => &mut self.new_folder_name,
                     ActiveField::DownloadDir => &mut self.download_dir_text,
+                    ActiveField::SnippetTitle => &mut self.new_snippet_title,
+                    ActiveField::SnippetCommand => &mut self.new_snippet_cmd,
                 };
                 target.push_str(text.trim_end_matches(['\r', '\n']));
                 return true;
@@ -3611,6 +3651,11 @@ impl WeShellApp {
                     ActiveField::NewFolder => {
                         self.new_folder_open = false;
                         self.new_folder_name.clear();
+                    }
+                    ActiveField::SnippetTitle | ActiveField::SnippetCommand => {
+                        self.new_snippet_open = false;
+                        self.new_snippet_title.clear();
+                        self.new_snippet_cmd.clear();
                     }
                     ActiveField::DownloadDir => {
                         // Esc reverts the text box to the saved value.
@@ -3727,6 +3772,36 @@ impl WeShellApp {
                         self.commit_new_folder();
                         self.active_input = None;
                     }
+                    ActiveField::SnippetTitle => {
+                        self.active_input = Some(ActiveField::SnippetCommand);
+                    }
+                    ActiveField::SnippetCommand => {
+                        let title = self.new_snippet_title.trim().to_string();
+                        let raw_cmd = self.new_snippet_cmd.trim().to_string();
+                        if !raw_cmd.is_empty() {
+                            let final_title = if title.is_empty() {
+                                raw_cmd.chars().take(24).collect()
+                            } else {
+                                title
+                            };
+                            let cmd_with_nl = if raw_cmd.ends_with('\n') {
+                                raw_cmd
+                            } else {
+                                format!("{raw_cmd}\n")
+                            };
+                            self.snippets.push(UserSnippet {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                title: final_title,
+                                command: cmd_with_nl,
+                            });
+                            let _ = save_snippets(&self.snippets);
+                            self.show_toast("已保存命令片段".to_string());
+                        }
+                        self.new_snippet_open = false;
+                        self.new_snippet_title.clear();
+                        self.new_snippet_cmd.clear();
+                        self.active_input = None;
+                    }
                 }
                 return true;
             }
@@ -3780,6 +3855,8 @@ impl WeShellApp {
                     ActiveField::RenameHost => &mut self.renaming_host_text,
                     ActiveField::NewFolder => &mut self.new_folder_name,
                     ActiveField::DownloadDir => &mut self.download_dir_text,
+                    ActiveField::SnippetTitle => &mut self.new_snippet_title,
+                    ActiveField::SnippetCommand => &mut self.new_snippet_cmd,
                 };
                 target.pop();
                 return true;
@@ -3807,6 +3884,8 @@ impl WeShellApp {
                             ActiveField::RenameHost => &mut self.renaming_host_text,
                             ActiveField::NewFolder => &mut self.new_folder_name,
                             ActiveField::DownloadDir => &mut self.download_dir_text,
+                            ActiveField::SnippetTitle => &mut self.new_snippet_title,
+                            ActiveField::SnippetCommand => &mut self.new_snippet_cmd,
                         };
                         target.push_str(ch);
                         return true;
@@ -3880,15 +3959,135 @@ impl WeShellApp {
 
                 snip_list = snip_list.child(
                     div()
-                        .px_2()
+                        .px_1()
                         .pb_1()
-                        .text_size(px(11.0))
-                        .text_color(p.text_muted)
-                        .child("点击直接发送到当前终端"),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(p.text_muted)
+                                .child("点击发送到当前终端"),
+                        )
+                        .child(
+                            div()
+                                .id("snippet-add-btn")
+                                .px_1p5()
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(p.accent_soft)
+                                .border_1()
+                                .border_color(p.accent_border)
+                                .text_size(px(10.5))
+                                .text_color(p.accent)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.new_snippet_open = !this.new_snippet_open;
+                                    if this.new_snippet_open {
+                                        this.new_snippet_title.clear();
+                                        this.new_snippet_cmd.clear();
+                                        this.active_input = Some(ActiveField::SnippetTitle);
+                                        this.focus_handle.focus(window, cx);
+                                    } else {
+                                        this.active_input = None;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(if self.new_snippet_open { "取消" } else { "+ 新增" }),
+                        ),
                 );
 
-                for (idx, (title, cmd)) in SNIPPETS.iter().enumerate() {
-                    let cmd_str = (*cmd).to_string();
+                if self.new_snippet_open {
+                    let title_active = self.active_input == Some(ActiveField::SnippetTitle);
+                    let cmd_active = self.active_input == Some(ActiveField::SnippetCommand);
+                    let title_field = div()
+                        .h(px(26.0))
+                        .px_2()
+                        .rounded(px(5.0))
+                        .bg(p.bg_base)
+                        .border_1()
+                        .border_color(if title_active { p.accent } else { p.border_subtle })
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.5))
+                        .child(render_input_value(
+                            &self.new_snippet_title,
+                            "名称（如 查看端口）",
+                            title_active,
+                            false,
+                            self.cursor_blink_on,
+                            p,
+                            self.input_ime(ActiveField::SnippetTitle, cx),
+                        ));
+                    let cmd_field = div()
+                        .h(px(26.0))
+                        .px_2()
+                        .rounded(px(5.0))
+                        .bg(p.bg_base)
+                        .border_1()
+                        .border_color(if cmd_active { p.accent } else { p.border_subtle })
+                        .flex()
+                        .items_center()
+                        .font_family("Menlo")
+                        .text_size(px(11.0))
+                        .child(render_input_value(
+                            &self.new_snippet_cmd,
+                            "命令（回车保存）",
+                            cmd_active,
+                            false,
+                            self.cursor_blink_on,
+                            p,
+                            self.input_ime(ActiveField::SnippetCommand, cx),
+                        ));
+                    snip_list = snip_list.child(
+                        div()
+                            .p_2()
+                            .mb_1()
+                            .rounded(px(6.0))
+                            .bg(p.bg_surface)
+                            .border_1()
+                            .border_color(p.border_strong)
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.active_input = Some(ActiveField::SnippetTitle);
+                                            this.focus_handle.focus(window, cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(title_field),
+                            )
+                            .child(
+                                div()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.active_input = Some(ActiveField::SnippetCommand);
+                                            this.focus_handle.focus(window, cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(cmd_field),
+                            ),
+                    );
+                }
+
+                let sq = self.search_query.trim().to_lowercase();
+                for (idx, snip) in self.snippets.iter().enumerate() {
+                    if !sq.is_empty()
+                        && !snip.title.to_lowercase().contains(&sq)
+                        && !snip.command.to_lowercase().contains(&sq)
+                    {
+                        continue;
+                    }
+                    let cmd_str = snip.command.clone();
+                    let del_id = snip.id.clone();
                     snip_list = snip_list.child(
                         div()
                             .id(SharedString::from(format!("snip-{idx}")))
@@ -3911,10 +4110,35 @@ impl WeShellApp {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_primary)
-                                    .child(*title),
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .truncate()
+                                            .child(snip.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("snip-del-{idx}")))
+                                            .px_1()
+                                            .rounded(px(3.0))
+                                            .text_size(px(11.0))
+                                            .text_color(p.text_muted)
+                                            .hover(|s| s.bg(p.bg_elevated).text_color(c(0xf43f5eff)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.snippets.retain(|s| s.id != del_id);
+                                                let _ = save_snippets(&this.snippets);
+                                                this.show_toast("已删除命令片段".to_string());
+                                                cx.notify();
+                                            }))
+                                            .child("×"),
+                                    ),
                             )
                             .child(
                                 div()
@@ -3922,7 +4146,7 @@ impl WeShellApp {
                                     .text_size(px(11.0))
                                     .text_color(p.text_muted)
                                     .truncate()
-                                    .child(cmd.trim()),
+                                    .child(snip.command.trim().to_string()),
                             ),
                     );
                 }
@@ -4185,60 +4409,58 @@ impl WeShellApp {
                         false,
                         cx,
                     );
-                    let is_telnet = self.ssh_form.kind == SessionKind::Telnet;
+                    let is_telnet = matches!(
+                        self.ssh_form.kind,
+                        SessionKind::Telnet | SessionKind::Serial
+                    );
+                    let proto_btn = |id: &'static str,
+                                     label: &'static str,
+                                     kind: SessionKind,
+                                     default_p: &'static str,
+                                     cx: &mut Context<Self>| {
+                        let active = self.ssh_form.kind == kind;
+                        div()
+                            .id(id)
+                            .flex_1()
+                            .h(px(24.0))
+                            .rounded(px(5.0))
+                            .bg(if active { p.accent_soft } else { p.bg_base })
+                            .border_1()
+                            .border_color(if active {
+                                p.accent_border
+                            } else {
+                                p.border_subtle
+                            })
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.5))
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active { p.accent } else { p.text_muted })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.ssh_form.kind = kind.clone();
+                                if matches!(
+                                    this.ssh_form.port.as_str(),
+                                    "" | "22" | "23" | "115200"
+                                ) {
+                                    this.ssh_form.port = default_p.to_string();
+                                }
+                                cx.notify();
+                            }))
+                            .child(label)
+                    };
                     let proto_row = div()
                         .flex()
                         .gap_1()
-                        .child(
-                            div()
-                                .id("form-proto-ssh")
-                                .flex_1()
-                                .h(px(24.0))
-                                .rounded(px(5.0))
-                                .bg(if !is_telnet { p.accent_soft } else { p.bg_base })
-                                .border_1()
-                                .border_color(if !is_telnet { p.accent_border } else { p.border_subtle })
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(11.0))
-                                .font_weight(if !is_telnet { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                                .text_color(if !is_telnet { p.accent } else { p.text_muted })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.ssh_form.kind = SessionKind::Ssh;
-                                    if this.ssh_form.port == "23" {
-                                        this.ssh_form.port = "22".to_string();
-                                    }
-                                    cx.notify();
-                                }))
-                                .child("SSH"),
-                        )
-                        .child(
-                            div()
-                                .id("form-proto-telnet")
-                                .flex_1()
-                                .h(px(24.0))
-                                .rounded(px(5.0))
-                                .bg(if is_telnet { p.accent_soft } else { p.bg_base })
-                                .border_1()
-                                .border_color(if is_telnet { p.accent_border } else { p.border_subtle })
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(11.0))
-                                .font_weight(if is_telnet { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                                .text_color(if is_telnet { p.accent } else { p.text_muted })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.ssh_form.kind = SessionKind::Telnet;
-                                    if this.ssh_form.port == "22" {
-                                        this.ssh_form.port = "23".to_string();
-                                    }
-                                    cx.notify();
-                                }))
-                                .child("Telnet"),
-                        );
+                        .child(proto_btn("form-proto-ssh", "SSH", SessionKind::Ssh, "22", cx))
+                        .child(proto_btn("form-proto-telnet", "Telnet", SessionKind::Telnet, "23", cx))
+                        .child(proto_btn("form-proto-mosh", "Mosh", SessionKind::Mosh, "22", cx))
+                        .child(proto_btn("form-proto-serial", "Serial", SessionKind::Serial, "115200", cx));
 
                     let is_editing = self.ssh_form.editing_id.is_some();
                     list = list.child(
@@ -4450,6 +4672,8 @@ impl WeShellApp {
                                 SessionKind::LocalShell => c(0x10b981ff),
                                 SessionKind::Ssh => p.accent,
                                 SessionKind::Telnet => c(0xf59e0bff),
+                                SessionKind::Serial => c(0x8b5cf6ff),
+                                SessionKind::Mosh => c(0x06b6d4ff),
                             };
                             let subtitle = self.host_subtitle(&item);
                             let accent_col = p.accent;
@@ -4917,6 +5141,8 @@ impl WeShellApp {
                 SessionKind::LocalShell => c(0x10b981ff),
                 SessionKind::Ssh => p.accent,
                 SessionKind::Telnet => c(0xf59e0bff),
+                SessionKind::Serial => c(0x8b5cf6ff),
+                SessionKind::Mosh => c(0x06b6d4ff),
             };
             let sub = self.host_subtitle(&item);
 
@@ -5939,7 +6165,32 @@ fn file_cells(
                     .justify_center()
                     .gap_0p5()
                     .when(!is_dir, |el| {
+                        let full_for_edit = full_for_dl.clone();
                         el.child(
+                            div()
+                                .id(SharedString::from(format!("sftp-edit-{idx}")))
+                                .p_1()
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(p.bg_elevated))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(profile) = this.active_ssh_profile() {
+                                        let (tx, rx) = mpsc::channel();
+                                        this.sftp.edit_rxs.push(rx);
+                                        spawn_sftp_edit_remote(
+                                            profile,
+                                            full_for_edit.clone(),
+                                            false,
+                                            tx,
+                                        );
+                                        this.show_toast("正在拉取远程文件并用本地编辑器打开…".to_string());
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(icon("icons/pencil.svg", 12.0, p.text_muted)),
+                        )
+                        .child(
                             div()
                                 .id(SharedString::from(format!("sftp-dl-{idx}")))
                                 .p_1()
@@ -11327,6 +11578,8 @@ impl Render for WeShellApp {
                     SessionKind::LocalShell => c(0x10b981ff),
                     SessionKind::Ssh => p.accent,
                     SessionKind::Telnet => c(0xf59e0bff),
+                    SessionKind::Serial => c(0x8b5cf6ff),
+                    SessionKind::Mosh => c(0x06b6d4ff),
                 },
                 // Connecting / reconnecting: amber.
                 _ => c(0xf59e0bff),

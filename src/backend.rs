@@ -114,6 +114,7 @@ pub struct TransferRecord {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct TransferProgress {
     pub id: u64,
     pub direction: TransferDirection,
@@ -684,9 +685,305 @@ pub fn spawn_session(
                 run_telnet_session(profile, ev_tx, async_cmd_rx, notify).await;
             });
         }
+        SessionKind::Serial => {
+            std::thread::spawn(move || {
+                if let Err(e) = run_serial_session(profile, ev_tx.clone(), cmd_rx, notify.clone()) {
+                    let _ = ev_tx.send(BackendEvent::Closed(format!("串口连接错误：{e}")));
+                    notify();
+                }
+            });
+        }
+        SessionKind::Mosh => {
+            std::thread::spawn(move || {
+                if let Err(e) =
+                    run_mosh_session(profile, cols, rows, ev_tx.clone(), cmd_rx, notify.clone())
+                {
+                    let _ = ev_tx.send(BackendEvent::Closed(format!("Mosh 会话错误：{e}")));
+                    notify();
+                }
+            });
+        }
     }
 
     (BackendHandle { cmd_tx }, ev_rx)
+}
+
+fn run_serial_session(
+    profile: SessionProfile,
+    ev_tx: Sender<BackendEvent>,
+    cmd_rx: Receiver<BackendCmd>,
+    notify: Arc<dyn Fn() + Send + Sync>,
+) -> Result<()> {
+    let baud = if profile.baud_rate == 0 {
+        115200
+    } else {
+        profile.baud_rate
+    };
+    let port_name = profile.host.trim().to_string();
+    if port_name.is_empty() {
+        anyhow::bail!("未指定串口设备路径（如 /dev/cu.usbserial-0001 或 COM3）");
+    }
+    let mut port = serial2::SerialPort::open(&port_name, baud)
+        .with_context(|| format!("无法打开串口 {port_name} @ {baud}"))?;
+    let _ = port.set_read_timeout(Duration::from_millis(120));
+
+    let _ = ev_tx.send(BackendEvent::Status(format!(
+        "Connected (Serial {port_name} @ {baud})"
+    )));
+    notify();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_port = port.try_clone()?;
+    let stop_read = stop.clone();
+    let ev_tx_read = ev_tx.clone();
+    let notify_read = notify.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while !stop_read.load(Ordering::Relaxed) {
+            match reader_port.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    if ev_tx_read
+                        .send(BackendEvent::Output(buf[..n].to_vec()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    notify_read();
+                }
+                Ok(_) => {}
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => {
+                    let _ = ev_tx_read.send(BackendEvent::Closed(format!("串口读取中断：{e}")));
+                    notify_read();
+                    break;
+                }
+            }
+        }
+    });
+
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            BackendCmd::Input(data) => {
+                if let Err(e) = port.write_all(&data) {
+                    let _ = ev_tx.send(BackendEvent::Closed(format!("串口写入失败：{e}")));
+                    notify();
+                    break;
+                }
+            }
+            BackendCmd::Resize(_, _) | BackendCmd::CancelReconnect | BackendCmd::ReconnectNow => {}
+            BackendCmd::Close => {
+                stop.store(true, Ordering::Relaxed);
+                break;
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+fn run_mosh_session(
+    profile: SessionProfile,
+    cols: u16,
+    rows: u16,
+    ev_tx: Sender<BackendEvent>,
+    cmd_rx: Receiver<BackendCmd>,
+    notify: Arc<dyn Fn() + Send + Sync>,
+) -> Result<()> {
+    let pty_system = native_pty_system();
+    let pair = pty_system.openpty(PtySize {
+        rows: rows.max(4),
+        cols: cols.max(10),
+        pixel_width: 0,
+        pixel_height: 0,
+    })?;
+
+    let mut cmd = CommandBuilder::new("mosh");
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    let mut ssh_cmd = format!("ssh -p {}", if profile.port == 0 { 22 } else { profile.port });
+    if let Some(key) = profile.private_key_path.as_deref().filter(|k| !k.trim().is_empty()) {
+        let expanded = expand_tilde(key.trim());
+        ssh_cmd.push_str(&format!(" -i {}", shell_quote(&expanded.to_string_lossy())));
+    }
+    cmd.arg("--ssh");
+    cmd.arg(ssh_cmd);
+    let target = if profile.username.trim().is_empty() {
+        profile.host.trim().to_string()
+    } else {
+        format!("{}@{}", profile.username.trim(), profile.host.trim())
+    };
+    cmd.arg(target);
+
+    let mut child = pair
+        .slave
+        .spawn_command(cmd)
+        .context("启动 mosh 失败，请确认本机已安装 mosh（macOS 可执行 brew install mosh）")?;
+    drop(pair.slave);
+
+    let mut reader = pair.master.try_clone_reader()?;
+    let writer = pair.master.take_writer()?;
+    let master: Arc<Mutex<Box<dyn MasterPty + Send>>> = Arc::new(Mutex::new(pair.master));
+    let writer = Arc::new(Mutex::new(writer));
+
+    let _ = ev_tx.send(BackendEvent::Status(format!(
+        "Connected (Mosh {})",
+        profile.host
+    )));
+    notify();
+
+    let ev_tx_read = ev_tx.clone();
+    let notify_read = notify.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    let _ = ev_tx_read.send(BackendEvent::Closed("Mosh 会话已退出".to_string()));
+                    notify_read();
+                    break;
+                }
+                Ok(n) => {
+                    if ev_tx_read
+                        .send(BackendEvent::Output(buf[..n].to_vec()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    notify_read();
+                }
+                Err(e) => {
+                    let _ = ev_tx_read.send(BackendEvent::Closed(format!("Mosh 读取中断：{e}")));
+                    notify_read();
+                    break;
+                }
+            }
+        }
+    });
+
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            BackendCmd::Input(data) => {
+                if let Ok(mut w) = writer.lock() {
+                    let _ = w.write_all(&data);
+                    let _ = w.flush();
+                }
+            }
+            BackendCmd::Resize(cols, rows) => {
+                if let Ok(m) = master.lock() {
+                    let _ = m.resize(PtySize {
+                        rows: rows.max(4),
+                        cols: cols.max(10),
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    });
+                }
+            }
+            BackendCmd::CancelReconnect | BackendCmd::ReconnectNow => {}
+            BackendCmd::Close => {
+                let _ = child.kill();
+                break;
+            }
+        }
+    }
+    let _ = child.wait();
+    Ok(())
+}
+
+/// Download a remote file to a local temp workspace, launch the OS default
+/// editor, and watch for saves to automatically upload changes back via SFTP.
+pub fn spawn_sftp_edit_remote(
+    profile: SessionProfile,
+    remote_path: String,
+    force_admin: bool,
+    tx: Sender<Result<String>>,
+) {
+    tokio_rt().spawn(async move {
+        let filename = remote_path
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("remote_file")
+            .to_string();
+        let edit_dir = std::env::temp_dir()
+            .join("weshell-edit")
+            .join(uuid::Uuid::new_v4().to_string());
+        if let Err(e) = std::fs::create_dir_all(&edit_dir) {
+            let _ = tx.send(Err(anyhow::anyhow!("创建临时编辑目录失败：{e}")));
+            return;
+        }
+        let local_path = edit_dir.join(&filename);
+
+        let (dl_tx, _dl_rx) = mpsc::channel();
+        let ctl = TransferControl::new();
+        let mut rep = ProgressReporter::new(dl_tx, next_transfer_id(), TransferDirection::Download, filename.clone());
+        if let Err(e) = run_download(&profile, &remote_path, &local_path, &ctl, &mut rep).await {
+            let _ = tx.send(Err(anyhow::anyhow!("拉取远程文件失败：{e}")));
+            let _ = std::fs::remove_dir_all(&edit_dir);
+            return;
+        }
+
+        // Open with OS default editor
+        let open_res = {
+            #[cfg(target_os = "macos")]
+            {
+                std::process::Command::new("open").arg(&local_path).spawn()
+            }
+            #[cfg(target_os = "windows")]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "start", "", &local_path.to_string_lossy()])
+                    .spawn()
+            }
+            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+            {
+                std::process::Command::new("xdg-open").arg(&local_path).spawn()
+            }
+        };
+        if let Err(e) = open_res {
+            let _ = tx.send(Err(anyhow::anyhow!("打开本地编辑器失败：{e}")));
+            return;
+        }
+
+        let _ = tx.send(Ok(format!(
+            "已打开 {filename}，保存后将自动回传至远程"
+        )));
+
+        let mut last_meta = std::fs::metadata(&local_path)
+            .ok()
+            .and_then(|m| Some((m.modified().ok()?, m.len())));
+
+        // Poll for saves (up to 4 hours, every 1.2s)
+        let deadline = Instant::now() + Duration::from_secs(4 * 3600);
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let cur_meta = match std::fs::metadata(&local_path) {
+                Ok(m) => m.modified().ok().map(|t| (t, m.len())),
+                Err(_) => break,
+            };
+            if cur_meta.is_some() && cur_meta != last_meta {
+                last_meta = cur_meta;
+                let (up_tx, _up_rx) = mpsc::channel();
+                let up_ctl = TransferControl::new();
+                let mut up_rep = ProgressReporter::new(
+                    up_tx,
+                    next_transfer_id(),
+                    TransferDirection::Upload,
+                    filename.clone(),
+                );
+                match run_upload(&profile, &local_path, &remote_path, &up_ctl, &mut up_rep, force_admin).await {
+                    Ok(TransferOutcome::Done) => {
+                        let _ = tx.send(Ok(format!("已自动回传 {filename} 到远程服务器")));
+                    }
+                    Ok(TransferOutcome::Cancelled) => {}
+                    Err(e) => {
+                        let _ = tx.send(Err(anyhow::anyhow!("自动回传 {filename} 失败：{e}")));
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn run_local_shell(
