@@ -139,6 +139,7 @@ struct InputIme {
     app: Entity<WeShellApp>,
     focus_handle: FocusHandle,
     marked: String,
+    selected_all: bool,
 }
 
 fn render_input_value(
@@ -177,6 +178,7 @@ fn render_input_value(
         }
         _ => String::new(),
     };
+    let selected_all = ime.as_ref().map(|i| i.selected_all).unwrap_or(false);
     let registrar = ime.map(|i| ImeRegistrarElement {
         app: i.app,
         focus_handle: i.focus_handle,
@@ -202,7 +204,22 @@ fn render_input_value(
             .items_center()
             .overflow_hidden()
             .whitespace_nowrap()
-            .child(div().text_color(p.text_primary).child(shown))
+            .child(
+                div()
+                    .px(px(if selected_all && active { 2.0 } else { 0.0 }))
+                    .rounded(px(3.0))
+                    .bg(if selected_all && active {
+                        p.accent
+                    } else {
+                        c(0x00000000)
+                    })
+                    .text_color(if selected_all && active {
+                        p.on_accent
+                    } else {
+                        p.text_primary
+                    })
+                    .child(shown),
+            )
             .when(!marked_shown.is_empty(), |el| {
                 el.child(
                     div()
@@ -212,7 +229,7 @@ fn render_input_value(
                         .child(marked_shown),
                 )
             })
-            .when(active, |el| el.child(caret))
+            .when(active && !selected_all, |el| el.child(caret))
             .when_some(registrar, |el, r| el.child(r))
     }
 }
@@ -1590,6 +1607,8 @@ pub(crate) struct WeShellApp {
     renaming_host_text: String,
     context_menu: Option<ContextMenuState>,
     active_input: Option<ActiveField>,
+    /// True when the user pressed ⌘A or double-clicked inside the active input box.
+    input_selected_all: bool,
     /// Live IME composition state (terminal pane / active input box).
     /// See `ime.rs`: the terminal side remembers its pane, so a
     /// switch drops a stale composition instead of committing it in
@@ -1629,6 +1648,11 @@ pub(crate) struct WeShellApp {
     tab_drop_target: Option<(String, DropZone)>,
     /// Tab index currently hovered while reordering tabs in the top tab bar.
     tab_bar_drop_idx: Option<usize>,
+    /// True when dragging a split pane (`DragPane`) up onto the top tab bar to
+    /// detach it back into its own top-level tab.
+    tab_strip_pane_drop: bool,
+    /// Anti-flicker cooldown for live tab bar reordering.
+    tab_reorder_cooldown: Option<Instant>,
     /// Overwrite confirmation modal for same-name file upload/download.
     confirm_overwrite: Option<PendingOverwrite>,
     /// Editor-grade `⌘F` full-scrollback terminal log search state.
@@ -2017,6 +2041,7 @@ impl WeShellApp {
             renaming_host_text: String::new(),
             context_menu: None,
             active_input: None,
+            input_selected_all: false,
             ime: ImeState::new(),
             focus_handle,
             ssh_form: NewSshForm::default(),
@@ -2040,6 +2065,8 @@ impl WeShellApp {
             pane_drag_cooldown: None,
             tab_drop_target: None,
             tab_bar_drop_idx: None,
+            tab_strip_pane_drop: false,
+            tab_reorder_cooldown: None,
             confirm_overwrite: None,
             term_search_open: false,
             term_search_query: String::new(),
@@ -2456,13 +2483,16 @@ impl WeShellApp {
                         || app.pane_drag_last_move.is_some()
                         || app.pane_drag_cooldown.is_some()
                         || app.tab_drop_target.is_some()
-                        || app.tab_bar_drop_idx.is_some())
+                        || app.tab_bar_drop_idx.is_some()
+                        || app.tab_strip_pane_drop)
                 {
                     app.pane_drop_target = None;
                     app.pane_drag_last_move = None;
                     app.pane_drag_cooldown = None;
                     app.tab_drop_target = None;
                     app.tab_bar_drop_idx = None;
+                    app.tab_strip_pane_drop = false;
+                    app.tab_reorder_cooldown = None;
                     any_changed = true;
                 }
 
@@ -3359,6 +3389,45 @@ impl WeShellApp {
         self.sync_drawer_session();
     }
 
+    /// Detach a pane out of a multi-pane split back into its own top-level tab
+    /// (triggered when dragging a split pane up onto the top tab bar).
+    fn detach_pane_to_tab(&mut self, pane_id: &str) {
+        let Some(src_idx) = self
+            .tabs
+            .iter()
+            .position(|g| g.root.find(pane_id).is_some())
+        else {
+            return;
+        };
+        if self.tabs[src_idx].root.count() <= 1 {
+            return;
+        }
+        let src_root = std::mem::replace(&mut self.tabs[src_idx].root, PaneNode::Empty);
+        let (remaining, taken) = src_root.take_leaf(pane_id);
+        let Some(moved) = taken else {
+            self.tabs[src_idx].root = remaining.unwrap_or(PaneNode::Empty);
+            return;
+        };
+        if let Some(rest) = remaining {
+            let next_active = rest.first_id().to_string();
+            self.tabs[src_idx].root = rest;
+            if self.tabs[src_idx].active_pane_id == pane_id {
+                self.tabs[src_idx].active_pane_id = next_active;
+            }
+        }
+        self.ime.clear_all();
+        let new_tab_id = uuid::Uuid::new_v4().to_string();
+        let active_pane_id = moved.id.clone();
+        self.tabs.push(TabGroup {
+            id: new_tab_id,
+            active_pane_id,
+            root: PaneNode::Leaf(moved),
+            pinned: false,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        self.show_toast("已拆分为独立标签页".to_string());
+    }
+
     fn move_pane_to_edge(
         &mut self,
         tab_idx: usize,
@@ -3417,8 +3486,15 @@ impl WeShellApp {
         dir: SplitDir,
         new_first: bool,
     ) {
-        if drag.group_idx == target_tab_idx
-            || drag.group_idx >= self.tabs.len()
+        let Some(src_idx) = self
+            .tabs
+            .iter()
+            .position(|g| g.root.find(&drag.pane_id).is_some())
+        else {
+            return;
+        };
+        if src_idx == target_tab_idx
+            || src_idx >= self.tabs.len()
             || target_tab_idx >= self.tabs.len()
         {
             return;
@@ -3429,24 +3505,23 @@ impl WeShellApp {
         }
         // Take the dragged pane out of its source group without
         // closing its backend.
-        let src_root = std::mem::replace(&mut self.tabs[drag.group_idx].root, PaneNode::Empty);
+        let src_root = std::mem::replace(&mut self.tabs[src_idx].root, PaneNode::Empty);
         let (remaining, taken) = src_root.take_leaf(&drag.pane_id);
         let Some(moved) = taken else {
-            self.tabs[drag.group_idx].root = remaining.unwrap_or(PaneNode::Empty);
+            self.tabs[src_idx].root = remaining.unwrap_or(PaneNode::Empty);
             return;
         };
         match remaining {
             Some(r) => {
-                self.tabs[drag.group_idx].root = r;
-                if self.tabs[drag.group_idx].active_pane_id == drag.pane_id {
-                    let first = self.tabs[drag.group_idx].root.first_id().to_string();
-                    self.tabs[drag.group_idx].active_pane_id = first;
+                self.tabs[src_idx].root = r;
+                if self.tabs[src_idx].active_pane_id == drag.pane_id {
+                    let first = self.tabs[src_idx].root.first_id().to_string();
+                    self.tabs[src_idx].active_pane_id = first;
                 }
             }
             None => {
                 // Last pane of its group: the tab goes away, the
                 // session moves on in the target group.
-                let src_idx = drag.group_idx;
                 self.tabs.remove(src_idx);
                 if target_tab_idx > src_idx {
                     target_tab_idx -= 1;
@@ -4005,6 +4080,7 @@ impl WeShellApp {
             app: cx.entity(),
             focus_handle: self.focus_handle.clone(),
             marked: self.ime.input_marked.clone().unwrap_or_default(),
+            selected_all: self.input_selected_all,
         })
     }
 
@@ -4156,42 +4232,77 @@ impl WeShellApp {
             return false;
         };
         let ks = &event.keystroke;
-        if ks.modifiers.platform && ks.key.as_str() == "v" {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                let target = match field {
-                    ActiveField::Search => &mut self.search_query,
-                    ActiveField::QuickTarget => &mut self.quick_target,
-                    ActiveField::QuickPassword => &mut self.quick_password,
-                    ActiveField::FormName => &mut self.ssh_form.name,
-                    ActiveField::FormHost => &mut self.ssh_form.host,
-                    ActiveField::FormPort => &mut self.ssh_form.port,
-                    ActiveField::FormUser => &mut self.ssh_form.user,
-                    ActiveField::FormPassword => &mut self.ssh_form.password,
-                    ActiveField::FormProxyJump => &mut self.ssh_form.proxy_jump,
-                    ActiveField::FormPortForwards => &mut self.ssh_form.port_forwards,
-                    ActiveField::ComposeInput => &mut self.compose_input,
-                    ActiveField::PaletteQuery => &mut self.palette_query,
-                    ActiveField::SftpPath => &mut self.sftp.current_path,
-                    ActiveField::SftpNewFolder => &mut self.sftp.new_folder_name,
-                    ActiveField::SftpUploadLocal => &mut self.sftp.upload_local_path,
-                    ActiveField::RenameGroup => &mut self.renaming_group_text,
-                    ActiveField::RenameHost => &mut self.renaming_host_text,
-                    ActiveField::NewFolder => &mut self.new_folder_name,
-                    ActiveField::DownloadDir => &mut self.download_dir_text,
-                    ActiveField::SnippetTitle => &mut self.new_snippet_title,
-                    ActiveField::SnippetCommand => &mut self.new_snippet_cmd,
-                    ActiveField::TermSearch => &mut self.term_search_query,
-                };
-                target.push_str(text.trim_end_matches(['\r', '\n']));
-                if field == ActiveField::TermSearch {
-                    self.recompute_term_search(true);
+        let cmd_mod = if cfg!(target_os = "macos") {
+            ks.modifiers.platform
+        } else {
+            ks.modifiers.control
+        };
+        if cmd_mod {
+            match ks.key.as_str() {
+                "a" => {
+                    if let Some(txt) = self.active_input_text() {
+                        if !txt.is_empty() {
+                            self.input_selected_all = true;
+                        }
+                    }
+                    return true;
                 }
-                return true;
+                "c" => {
+                    if let Some(txt) = self.active_input_text() {
+                        if !txt.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(txt.to_string()));
+                        }
+                    }
+                    return true;
+                }
+                "x" => {
+                    if let Some(txt) = self.active_input_text().map(|s| s.to_string()) {
+                        if !txt.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                            if let Some(t) = self.active_input_text_mut() {
+                                t.clear();
+                            }
+                            self.input_selected_all = false;
+                            if field == ActiveField::TermSearch {
+                                self.recompute_term_search(true);
+                            }
+                        }
+                    }
+                    return true;
+                }
+                "backspace" => {
+                    if let Some(t) = self.active_input_text_mut() {
+                        t.clear();
+                    }
+                    self.input_selected_all = false;
+                    if field == ActiveField::TermSearch {
+                        self.recompute_term_search(true);
+                    }
+                    return true;
+                }
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let clear_first = self.input_selected_all;
+                        self.input_selected_all = false;
+                        if let Some(target) = self.active_input_text_mut() {
+                            if clear_first {
+                                target.clear();
+                            }
+                            target.push_str(text.trim_end_matches(['\r', '\n']));
+                        }
+                        if field == ActiveField::TermSearch {
+                            self.recompute_term_search(true);
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+                _ => {}
             }
-            return false;
         }
         match ks.key.as_str() {
             "escape" => {
+                self.input_selected_all = false;
                 match field {
                     ActiveField::Search => self.search_query.clear(),
                     ActiveField::PaletteQuery => {
@@ -4416,31 +4527,15 @@ impl WeShellApp {
                 _ => return false,
             },
             "backspace" => {
-                let target = match field {
-                    ActiveField::Search => &mut self.search_query,
-                    ActiveField::QuickTarget => &mut self.quick_target,
-                    ActiveField::QuickPassword => &mut self.quick_password,
-                    ActiveField::FormName => &mut self.ssh_form.name,
-                    ActiveField::FormHost => &mut self.ssh_form.host,
-                    ActiveField::FormPort => &mut self.ssh_form.port,
-                    ActiveField::FormUser => &mut self.ssh_form.user,
-                    ActiveField::FormPassword => &mut self.ssh_form.password,
-                    ActiveField::FormProxyJump => &mut self.ssh_form.proxy_jump,
-                    ActiveField::FormPortForwards => &mut self.ssh_form.port_forwards,
-                    ActiveField::ComposeInput => &mut self.compose_input,
-                    ActiveField::PaletteQuery => &mut self.palette_query,
-                    ActiveField::SftpPath => &mut self.sftp.current_path,
-                    ActiveField::SftpNewFolder => &mut self.sftp.new_folder_name,
-                    ActiveField::SftpUploadLocal => &mut self.sftp.upload_local_path,
-                    ActiveField::RenameGroup => &mut self.renaming_group_text,
-                    ActiveField::RenameHost => &mut self.renaming_host_text,
-                    ActiveField::NewFolder => &mut self.new_folder_name,
-                    ActiveField::DownloadDir => &mut self.download_dir_text,
-                    ActiveField::SnippetTitle => &mut self.new_snippet_title,
-                    ActiveField::SnippetCommand => &mut self.new_snippet_cmd,
-                    ActiveField::TermSearch => &mut self.term_search_query,
-                };
-                target.pop();
+                let clear_all = self.input_selected_all;
+                self.input_selected_all = false;
+                if let Some(target) = self.active_input_text_mut() {
+                    if clear_all {
+                        target.clear();
+                    } else {
+                        target.pop();
+                    }
+                }
                 if field == ActiveField::TermSearch {
                     self.recompute_term_search(true);
                 }
@@ -4449,31 +4544,14 @@ impl WeShellApp {
             _ => {
                 if let Some(ch) = &ks.key_char {
                     if !ks.modifiers.platform && !ks.modifiers.control {
-                        let target = match field {
-                            ActiveField::Search => &mut self.search_query,
-                            ActiveField::QuickTarget => &mut self.quick_target,
-                            ActiveField::QuickPassword => &mut self.quick_password,
-                            ActiveField::FormName => &mut self.ssh_form.name,
-                            ActiveField::FormHost => &mut self.ssh_form.host,
-                            ActiveField::FormPort => &mut self.ssh_form.port,
-                            ActiveField::FormUser => &mut self.ssh_form.user,
-                            ActiveField::FormPassword => &mut self.ssh_form.password,
-                            ActiveField::FormProxyJump => &mut self.ssh_form.proxy_jump,
-                            ActiveField::FormPortForwards => &mut self.ssh_form.port_forwards,
-                            ActiveField::ComposeInput => &mut self.compose_input,
-                            ActiveField::PaletteQuery => &mut self.palette_query,
-                            ActiveField::SftpPath => &mut self.sftp.current_path,
-                            ActiveField::SftpNewFolder => &mut self.sftp.new_folder_name,
-                            ActiveField::SftpUploadLocal => &mut self.sftp.upload_local_path,
-                            ActiveField::RenameGroup => &mut self.renaming_group_text,
-                            ActiveField::RenameHost => &mut self.renaming_host_text,
-                            ActiveField::NewFolder => &mut self.new_folder_name,
-                            ActiveField::DownloadDir => &mut self.download_dir_text,
-                            ActiveField::SnippetTitle => &mut self.new_snippet_title,
-                            ActiveField::SnippetCommand => &mut self.new_snippet_cmd,
-                            ActiveField::TermSearch => &mut self.term_search_query,
-                        };
-                        target.push_str(ch);
+                        let clear_all = self.input_selected_all;
+                        self.input_selected_all = false;
+                        if let Some(target) = self.active_input_text_mut() {
+                            if clear_all {
+                                target.clear();
+                            }
+                            target.push_str(ch);
+                        }
                         if field == ActiveField::TermSearch {
                             self.recompute_term_search(true);
                         }
@@ -12938,7 +13016,21 @@ fn file_cells(
                                 return;
                             }
                             let drag = ev.drag(cx);
-                            if drag.group_idx == tab_idx {
+                            let src_idx = this
+                                .tabs
+                                .iter()
+                                .position(|g| g.root.find(&drag.pane_id).is_some());
+                            // If the user grabbed the currently active tab and dragged it
+                            // down onto the terminal, automatically reveal an adjacent tab
+                            // underneath so they can drop it into a split effortlessly!
+                            if src_idx == Some(tab_idx) {
+                                if this.tabs.len() >= 2 && f32::from(pos.y) > 54.0 {
+                                    let next_tab = if tab_idx > 0 { tab_idx - 1 } else { 1 };
+                                    this.active_tab = next_tab;
+                                    this.tab_drop_target = None;
+                                    cx.notify();
+                                }
+                                cx.stop_propagation();
                                 return;
                             }
                             let w = f32::from(b.size.width).max(1.0);
@@ -13582,6 +13674,13 @@ fn file_cells(
         p: AppTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let in_alt_screen = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|g| g.active_pane())
+            .and_then(|pane| pane.engine.lock().ok())
+            .map(|e| e.snapshot(self.theme_id).alt_screen)
+            .unwrap_or(false);
         let active = self.active_input == Some(ActiveField::TermSearch);
         let has_query = !self.term_search_query.is_empty();
         let has_matches = !self.term_search_matches.is_empty();
@@ -13656,9 +13755,11 @@ fn file_cells(
                     .cursor_text()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
                             this.active_input = Some(ActiveField::TermSearch);
+                            this.input_selected_all =
+                                ev.click_count >= 2 && !this.term_search_query.is_empty();
                             this.focus_handle.focus(window, cx);
                             cx.notify();
                         }),
@@ -13691,6 +13792,45 @@ fn file_cells(
                         .text_color(count_color)
                         .whitespace_nowrap()
                         .child(count_text),
+                )
+            })
+            // Inside vim/less (alternate screen), offer a 1-click full-file `/` bridge
+            .when(in_alt_screen && has_query, |el| {
+                el.child(
+                    div()
+                        .id("term-search-vi-full")
+                        .h(px(22.0))
+                        .px_1p5()
+                        .rounded(px(5.0))
+                        .bg(p.accent_soft)
+                        .border_1()
+                        .border_color(p.accent_border)
+                        .hover(|s| s.opacity(0.85))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.accent)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            let q = this.term_search_query.clone();
+                            if !q.is_empty() {
+                                if let Some(pane) = this
+                                    .tabs
+                                    .get_mut(this.active_tab)
+                                    .and_then(|g| g.active_pane_mut())
+                                {
+                                    pane.vi_search_term = Some(q.clone());
+                                    pane.write_str(&format!("\x1b/{q}\r"));
+                                }
+                                this.active_input = None;
+                                this.input_selected_all = false;
+                                this.focus_handle.focus(window, cx);
+                                cx.notify();
+                            }
+                        }))
+                        .child("全文 /"),
                 )
             })
             // Case-sensitive toggle (Aa)
@@ -14990,24 +15130,23 @@ impl Render for WeShellApp {
                     })
                     .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<DragTab>, _, cx| {
                         if !ev.bounds.contains(&ev.event.position) {
-                            if this.tab_bar_drop_idx == Some(idx) {
-                                this.tab_bar_drop_idx = None;
-                                cx.notify();
-                            }
+                            return;
+                        }
+                        if this
+                            .tab_reorder_cooldown
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(160))
+                        {
+                            cx.stop_propagation();
                             return;
                         }
                         let drag = ev.drag(cx);
-                        if drag.group_idx != idx {
-                            if this.tab_bar_drop_idx != Some(idx) {
-                                this.tab_bar_drop_idx = Some(idx);
-                                cx.notify();
-                            }
-                        }
-                        cx.stop_propagation();
-                    }))
-                    .on_drop(cx.listener(move |this, drag: &DragTab, _, cx| {
-                        this.tab_bar_drop_idx = None;
-                        let from = drag.group_idx;
+                        let Some(from) = this
+                            .tabs
+                            .iter()
+                            .position(|g| g.root.find(&drag.pane_id).is_some())
+                        else {
+                            return;
+                        };
                         let to = idx;
                         if from != to && from < this.tabs.len() && to < this.tabs.len() {
                             let active_id = this
@@ -15021,7 +15160,14 @@ impl Render for WeShellApp {
                                     this.active_tab = new_idx;
                                 }
                             }
+                            this.tab_reorder_cooldown = Some(Instant::now());
+                            cx.notify();
                         }
+                        cx.stop_propagation();
+                    }))
+                    .on_drop(cx.listener(move |this, _drag: &DragTab, _, cx| {
+                        this.tab_bar_drop_idx = None;
+                        this.tab_reorder_cooldown = None;
                         cx.notify();
                     }))
                     .on_mouse_down(
@@ -15101,6 +15247,7 @@ impl Render for WeShellApp {
         }
 
         let tab_strip = div()
+            .id("top-tab-strip-drop")
             .flex_1()
             .h_full()
             .pr_2()
@@ -15108,7 +15255,48 @@ impl Render for WeShellApp {
             .items_center()
             .gap_1p5()
             .overflow_hidden()
+            // Drag a split pane UP onto the top tab bar to detach it into its own tab!
+            .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<DragPane>, _, cx| {
+                let inside = ev.bounds.contains(&ev.event.position);
+                if this.tab_strip_pane_drop != inside {
+                    this.tab_strip_pane_drop = inside;
+                    if inside {
+                        this.pane_drop_target = None;
+                    }
+                    cx.notify();
+                }
+                if inside {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_drop(cx.listener(|this, drag: &DragPane, _, cx| {
+                this.tab_strip_pane_drop = false;
+                this.pane_drop_target = None;
+                this.pane_drag_last_move = None;
+                this.pane_drag_cooldown = None;
+                this.detach_pane_to_tab(&drag.pane_id);
+                cx.notify();
+            }))
             .child(tab_scroll)
+            .when(self.tab_strip_pane_drop, |el| {
+                el.child(
+                    div()
+                        .h(px(26.0))
+                        .px_2p5()
+                        .rounded(px(7.0))
+                        .bg(p.accent_soft)
+                        .border_1()
+                        .border_color(p.accent)
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.accent)
+                        .child("+ 拆分为独立标签"),
+                )
+            })
             .child(
                 div()
                     .id("titlebar-zoom-spacer")
