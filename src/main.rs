@@ -1623,6 +1623,8 @@ pub(crate) struct WeShellApp {
     pane_drop_target: Option<(String, DropZone)>,
     /// Last live-reflow action applied during an active pane drag (prevents jitter).
     pane_drag_last_move: Option<(String, DropZone)>,
+    /// Cooldown timestamp + cursor point after a live pane reflow to prevent flicker.
+    pane_drag_cooldown: Option<(Instant, Point<Pixels>)>,
     /// (Pane id, edge zone) currently hovered by a tab drag (split target).
     tab_drop_target: Option<(String, DropZone)>,
     /// Tab index currently hovered while reordering tabs in the top tab bar.
@@ -2035,6 +2037,7 @@ impl WeShellApp {
             portal_burst: None,
             pane_drop_target: None,
             pane_drag_last_move: None,
+            pane_drag_cooldown: None,
             tab_drop_target: None,
             tab_bar_drop_idx: None,
             confirm_overwrite: None,
@@ -2451,11 +2454,13 @@ impl WeShellApp {
                 if !cx.has_active_drag()
                     && (app.pane_drop_target.is_some()
                         || app.pane_drag_last_move.is_some()
+                        || app.pane_drag_cooldown.is_some()
                         || app.tab_drop_target.is_some()
                         || app.tab_bar_drop_idx.is_some())
                 {
                     app.pane_drop_target = None;
                     app.pane_drag_last_move = None;
+                    app.pane_drag_cooldown = None;
                     app.tab_drop_target = None;
                     app.tab_bar_drop_idx = None;
                     any_changed = true;
@@ -3080,6 +3085,86 @@ impl WeShellApp {
     /// Handle files/folders dropped from Finder: expand folders recursively
     /// and upload every file to the SFTP current directory (or the remote
     /// home if the drawer was never opened).
+    /// Upload dropped file(s) directly to a SPECIFIC terminal pane's own SSH
+    /// profile and its own live working directory (`prompt_cwd`), so split panes
+    /// in different directories (`~` vs `/opt`) always upload to the exact pane
+    /// the user dropped onto!
+    fn handle_dropped_paths_for_pane(
+        &mut self,
+        tab_idx: usize,
+        pane_id: &str,
+        paths: Vec<PathBuf>,
+    ) {
+        let Some(pane) = self.tabs.get(tab_idx).and_then(|g| g.root.find(pane_id)) else {
+            self.handle_dropped_paths(paths);
+            return;
+        };
+        if pane.profile.kind != SessionKind::Ssh {
+            self.show_toast("本地终端无需上传文件，请拖到 SSH 窗格".to_string());
+            return;
+        }
+        let mut profile = pane.profile.clone();
+        if let Some(pwd) = &pane.learned_password {
+            profile.password = Some(pwd.clone());
+        }
+        let dest = pane
+            .prompt_cwd()
+            .map(|c| normalize_remote_path(&c, self.sftp.remote_home.as_deref()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.sftp.current_path.clone());
+
+        let mut files: Vec<(PathBuf, String)> = Vec::new();
+        for p in &paths {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "file".to_string());
+            let remote = Self::remote_join(&dest, &name);
+            collect_upload_files(p, &remote, &mut files);
+        }
+        if files.is_empty() {
+            self.show_toast("没有可上传的文件（空文件夹不会上传）".to_string());
+            return;
+        }
+        // Check same-name conflict when this pane's dir matches the loaded SFTP listing.
+        let same_dir =
+            self.sftp.listed_path == dest || (self.sftp.listed_path.is_empty() && dest == ".");
+        let existing_names: BTreeSet<&str> = if same_dir {
+            self.sftp.entries.iter().map(|e| e.name.as_str()).collect()
+        } else {
+            BTreeSet::new()
+        };
+        let mut conflicts = Vec::new();
+        for p in &paths {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if existing_names.contains(name) {
+                    conflicts.push(name.to_string());
+                }
+            }
+        }
+        if !conflicts.is_empty() {
+            self.confirm_overwrite = Some(PendingOverwrite::Upload {
+                profile,
+                files,
+                conflict_names: conflicts,
+            });
+            return;
+        }
+        let n = files.len();
+        for (local, remote) in files {
+            self.start_sftp_upload(profile.clone(), local, remote, false);
+        }
+        if !self.sftp.open && self.pane_finders.is_empty() {
+            self.sftp.open = true;
+            self.sftp.current_path = dest.clone();
+            self.refresh_sftp();
+        }
+        self.show_toast(format!(
+            "已开始上传 {n} 个文件到 {}",
+            Self::display_remote_dir(&dest)
+        ));
+    }
+
     fn handle_dropped_paths(&mut self, paths: Vec<PathBuf>) {
         let Some(profile) = self.active_ssh_profile() else {
             self.show_toast(format!("{}，再上传", self.no_ssh_message()));
@@ -4803,11 +4888,6 @@ impl WeShellApp {
                     .pt_1()
                     .pb_2()
                     .overflow_y_scroll()
-                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                        // Prevent macOS transparent titlebar from treating a tab
-                        // drag as a window-move drag!
-                        window.prevent_default();
-                    })
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -12352,7 +12432,18 @@ fn file_cells(
                     .map(|(_, pos, at)| (*pos, (at.elapsed().as_secs_f32() / 0.42).min(1.0)));
                 let pane_id_drop_ext = pane_id.clone();
                 let pane_id_drop_local = pane_id.clone();
-                let drop_dir = Self::display_remote_dir(&self.sftp.current_path);
+                // Show THIS pane's own live working directory (e.g. `~` vs `/opt`),
+                // never leaking a sibling pane's directory.
+                let drop_dir = pane
+                    .prompt_cwd()
+                    .map(|c| Self::display_remote_dir(&c))
+                    .unwrap_or_else(|| {
+                        if pane.profile.kind == SessionKind::Ssh {
+                            "~".to_string()
+                        } else {
+                            Self::display_remote_dir(&self.sftp.current_path)
+                        }
+                    });
                 // Pane title for the title bar (same rule as the tab
                 // strip: live terminal title, else the profile name).
                 let pane_title = pane
@@ -12493,11 +12584,6 @@ fn file_cells(
                             }
                         }),
                     )
-                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                        // Prevent macOS transparent titlebar from treating a tab
-                        // drag as a window-move drag!
-                        window.prevent_default();
-                    })
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -12642,7 +12728,11 @@ fn file_cells(
                             pos,
                             Instant::now(),
                         ));
-                        this.handle_dropped_paths(paths.paths().to_vec());
+                        this.handle_dropped_paths_for_pane(
+                            tab_idx,
+                            &pane_id_drop_ext,
+                            paths.paths().to_vec(),
+                        );
                         cx.notify();
                     }))
                     // Internal drag from the local file list: same
@@ -12684,7 +12774,11 @@ fn file_cells(
                             pos,
                             Instant::now(),
                         ));
-                        this.handle_dropped_paths(vec![drag.path.clone()]);
+                        this.handle_dropped_paths_for_pane(
+                            tab_idx,
+                            &pane_id_drop_local,
+                            vec![drag.path.clone()],
+                        );
                         cx.notify();
                     }))
                     // Drag a pane by its title bar for LIVE real-time reflow:
@@ -12700,6 +12794,18 @@ fn file_cells(
                             let pos = ev.event.position;
                             if !b.contains(&pos) {
                                 return;
+                            }
+                            // Anti-flicker cooldown: after a live layout reflow, wait
+                            // 260ms AND require at least 28px of deliberate pointer
+                            // travel before triggering another reflow.
+                            if let Some((at, last_pos)) = this.pane_drag_cooldown {
+                                let dx = f32::from(pos.x) - f32::from(last_pos.x);
+                                let dy = f32::from(pos.y) - f32::from(last_pos.y);
+                                let dist = (dx * dx + dy * dy).sqrt();
+                                if at.elapsed() < Duration::from_millis(260) || dist < 28.0 {
+                                    cx.stop_propagation();
+                                    return;
+                                }
                             }
                             let drag = ev.drag(cx);
                             let w = f32::from(b.size.width).max(1.0);
@@ -12750,6 +12856,7 @@ fn file_cells(
                                 return;
                             }
                             this.pane_drag_last_move = Some(action_key);
+                            this.pane_drag_cooldown = Some((Instant::now(), pos));
                             this.pane_drop_target = None;
 
                             match zone {
@@ -12802,6 +12909,7 @@ fn file_cells(
                     .on_drop(cx.listener(move |this, _drag: &DragPane, _, cx| {
                         this.pane_drop_target = None;
                         this.pane_drag_last_move = None;
+                        this.pane_drag_cooldown = None;
                         cx.notify();
                     }))
                     // Drag a tab onto a pane to split it: the hovered
@@ -14199,7 +14307,17 @@ fn file_cells(
                 is_dir,
                 is_local,
             } => {
-                let mut box_el = div().flex().flex_col().gap(px(2.0));
+                let mut box_el = div()
+                    .w(px(214.0))
+                    .p_1()
+                    .rounded(px(9.0))
+                    .bg(p.bg_surface)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0));
                 let pid = pane_id.clone();
                 let fname = name.clone();
                 let fpath = full_path.clone();
@@ -14906,11 +15024,6 @@ impl Render for WeShellApp {
                         }
                         cx.notify();
                     }))
-                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                        // Prevent macOS transparent titlebar from treating a tab
-                        // drag as a window-move drag!
-                        window.prevent_default();
-                    })
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -15005,6 +15118,8 @@ impl Render for WeShellApp {
                     .on_mouse_down(MouseButton::Left, |ev, window, _| {
                         if ev.click_count == 2 {
                             window.zoom_window();
+                        } else {
+                            window.start_window_move();
                         }
                     }),
             )
@@ -15893,6 +16008,7 @@ fn open_main_window(cx: &mut App) {
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            app_owns_titlebar_drag: true,
             titlebar: Some(TitlebarOptions {
                 title: Some("WeShell".into()),
                 appears_transparent: true,
