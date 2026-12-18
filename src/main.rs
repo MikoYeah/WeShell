@@ -45,10 +45,10 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use terminal_view::{
-    copy_selection_text, handle_mouse_down, handle_mouse_move, handle_mouse_up,
-    handle_scroll_wheel, handle_terminal_key, open_url_in_browser, paste_clipboard_to_tab,
-    select_all_visible, url_at_position, ConnState, ImeRegistrarElement, TerminalCanvasElement,
-    TerminalTab,
+    auto_scroll_selection, copy_selection_text, handle_mouse_down, handle_mouse_move,
+    handle_mouse_up, handle_scroll_wheel, handle_terminal_key, open_url_in_browser,
+    paste_clipboard_to_tab, select_all_visible, url_at_position, ConnState, ImeRegistrarElement,
+    TerminalCanvasElement, TerminalTab,
 };
 use theme::{all_themes, theme_for, AppTheme, CursorStyle, IpDisplayMode, ThemeId};
 use update::{ReleaseEntry, UpdateCheckOutcome, UpdateInfo, CURRENT_VERSION};
@@ -2625,6 +2625,16 @@ impl WeShellApp {
                         .files_scroll
                         .set_offset(point(px(head_x), px(body_y)));
                     any_changed = true;
+                }
+
+                // Auto-scroll active terminal pane when drag-selecting past the
+                // top or bottom edge so multi-screen log selection works smoothly.
+                if let Some(group) = app.tabs.get_mut(app.active_tab) {
+                    if let Some(pane) = group.active_pane_mut() {
+                        if auto_scroll_selection(pane) {
+                            any_changed = true;
+                        }
+                    }
                 }
 
                 // In-app update worker events.
@@ -17170,6 +17180,7 @@ impl Render for WeShellApp {
                 )
         };
 
+        #[allow(unused_mut)]
         let mut titlebar = div()
             .h(px(38.0))
             .w_full()
@@ -17608,6 +17619,20 @@ impl Render for WeShellApp {
                     }
                     return;
                 }
+                // Keep tracking terminal drag-selection even after the pointer
+                // leaves the pane bounds (e.g. above titlebar or below statusbar)
+                // so edge auto-scrolling stays responsive.
+                if let Some(pane) = this
+                    .tabs
+                    .get_mut(this.active_tab)
+                    .and_then(|g| g.active_pane_mut())
+                {
+                    if pane.selecting {
+                        handle_mouse_move(pane, ev);
+                        cx.notify();
+                        return;
+                    }
+                }
                 let Some(field) = this.input_drag_field else {
                     return;
                 };
@@ -17639,8 +17664,24 @@ impl Render for WeShellApp {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
                     let mut changed = false;
+                    if let Some(pane) = this
+                        .tabs
+                        .get_mut(this.active_tab)
+                        .and_then(|g| g.active_pane_mut())
+                    {
+                        if pane.selecting {
+                            handle_mouse_up(pane, ev);
+                            if this.copy_on_select {
+                                if let Some(text) = copy_selection_text(pane) {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                    this.show_toast("已自动复制".to_string());
+                                }
+                            }
+                            changed = true;
+                        }
+                    }
                     if this.split_resize.is_some() {
                         this.split_resize = None;
                         changed = true;

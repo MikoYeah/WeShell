@@ -368,19 +368,34 @@ impl TermEngine {
         self.rows
     }
 
-    pub fn extract_text_range(&self, start_row: usize, start_col: usize, end_row: usize, end_col: usize) -> String {
-        let content = self.term.renderable_content();
-        let offset = content.display_offset as i32;
-        let ((r0, c0), (r1, c1)) = if (start_row, start_col) <= (end_row, end_col) {
-            ((start_row, start_col), (end_row, end_col))
+    pub fn display_offset(&self) -> usize {
+        self.term.renderable_content().display_offset
+    }
+
+    /// Extract text across an arbitrary `(grid_line, col)` range, spanning
+    /// both the scrollback history (`line < 0`) and active viewport (`line >= 0`).
+    pub fn extract_text_range(
+        &self,
+        start_line: i32,
+        start_col: usize,
+        end_line: i32,
+        end_col: usize,
+    ) -> String {
+        let ((r0, c0), (r1, c1)) = if (start_line, start_col) <= (end_line, end_col) {
+            ((start_line, start_col), (end_line, end_col))
         } else {
-            ((end_row, end_col), (start_row, start_col))
+            ((end_line, end_col), (start_line, start_col))
         };
 
         let grid = self.term.grid();
+        let min_line = -(grid.history_size() as i32);
+        let max_line = (self.rows as i32).saturating_sub(1);
+        let r0_clamped = r0.clamp(min_line, max_line);
+        let r1_clamped = r1.clamp(min_line, max_line);
+
         let mut out = String::new();
-        for row in r0..=r1.min(self.rows.saturating_sub(1)) {
-            let line = Line(row as i32 - offset);
+        for row in r0_clamped..=r1_clamped {
+            let line = Line(row);
             let col_start = if row == r0 { c0 } else { 0 };
             let col_end = if row == r1 {
                 c1.min(self.cols.saturating_sub(1))
@@ -395,7 +410,7 @@ impl TermEngine {
                 }
             }
             out.push_str(line_str.trim_end());
-            if row < r1 {
+            if row < r1_clamped {
                 out.push('\n');
             }
         }

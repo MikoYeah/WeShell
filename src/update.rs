@@ -148,11 +148,136 @@ pub fn is_newer(remote: &str, current: &str) -> bool {
     false
 }
 
+/// Parse macOS `scutil --proxy` output into a curl-compatible proxy URL
+/// (e.g. `http://127.0.0.1:7890` or `socks5h://127.0.0.1:7891`).
+fn parse_macos_scutil_proxy(output: &str) -> Option<String> {
+    let mut vals: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for line in output.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            vals.insert(k.trim(), v.trim());
+        }
+    }
+    if vals.get("HTTPSEnable").copied() == Some("1") {
+        if let (Some(h), Some(p)) = (vals.get("HTTPSProxy"), vals.get("HTTPSPort")) {
+            if !h.is_empty() && !p.is_empty() && *p != "0" {
+                return Some(format!("http://{h}:{p}"));
+            }
+        }
+    }
+    if vals.get("HTTPEnable").copied() == Some("1") {
+        if let (Some(h), Some(p)) = (vals.get("HTTPProxy"), vals.get("HTTPPort")) {
+            if !h.is_empty() && !p.is_empty() && *p != "0" {
+                return Some(format!("http://{h}:{p}"));
+            }
+        }
+    }
+    if vals.get("SOCKSEnable").copied() == Some("1") {
+        if let (Some(h), Some(p)) = (vals.get("SOCKSProxy"), vals.get("SOCKSPort")) {
+            if !h.is_empty() && !p.is_empty() && *p != "0" {
+                return Some(format!("socks5h://{h}:{p}"));
+            }
+        }
+    }
+    None
+}
+
+/// Detect the active proxy for `curl`, since macOS `.app` bundles launched from
+/// Finder and Windows GUI apps do not automatically pass OS proxy settings to `curl`.
+fn detect_system_proxy() -> Option<String> {
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ] {
+        if let Ok(v) = std::env::var(key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("scutil").arg("--proxy").output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(p) = parse_macos_scutil_proxy(&text) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let reg = Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if let Ok(out) = reg {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let enabled = text.lines().any(|l| {
+                    l.contains("ProxyEnable") && (l.contains("0x1") || l.trim().ends_with('1'))
+                });
+                if enabled {
+                    for line in text.lines() {
+                        if line.contains("ProxyServer") {
+                            if let Some(raw) = line.split_whitespace().last() {
+                                let host_port = raw
+                                    .split(';')
+                                    .find_map(|seg| seg.strip_prefix("https="))
+                                    .or_else(|| {
+                                        raw.split(';').find_map(|seg| seg.strip_prefix("http="))
+                                    })
+                                    .unwrap_or(raw)
+                                    .trim();
+                                if !host_port.is_empty() {
+                                    if host_port.contains("://") {
+                                        return Some(host_port.to_string());
+                                    }
+                                    return Some(format!("http://{host_port}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn new_curl_command() -> Command {
+    let mut cmd = Command::new("curl");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    if let Some(proxy) = detect_system_proxy() {
+        cmd.arg("--proxy").arg(proxy);
+    }
+    cmd
+}
+
 fn curl_get(url: &str) -> Result<Vec<u8>, String> {
-    let out = Command::new("curl")
+    let out = new_curl_command()
         .args([
             "-fsSL",
             "--http1.1",
+            "--connect-timeout",
+            "12",
             "--max-time",
             "20",
             "-H",
@@ -164,10 +289,19 @@ fn curl_get(url: &str) -> Result<Vec<u8>, String> {
         .output()
         .map_err(|e| format!("无法运行 curl（{e}），请确认系统已安装 curl"))?;
     if !out.status.success() {
-        return Err(format!(
-            "请求更新信息失败（curl 退出码 {}）",
-            out.status.code().unwrap_or(-1)
-        ));
+        let err_tail = String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .last()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if err_tail.is_empty() {
+            return Err(format!(
+                "请求更新信息失败（curl 退出码 {}）",
+                out.status.code().unwrap_or(-1)
+            ));
+        }
+        return Err(format!("请求更新信息失败：{err_tail}"));
     }
     Ok(out.stdout)
 }
@@ -356,10 +490,24 @@ fn download_asset(
     dest: &Path,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<(), String> {
-    let mut child = Command::new("curl")
+    let stderr_path = dest.with_extension("curl.err");
+    let stderr_stdio = std::fs::File::create(&stderr_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+
+    let mut child = new_curl_command()
         .args([
-            "-fsSL",
+            "-fSL",
+            "--http1.1",
+            "--connect-timeout",
+            "15",
+            "--speed-time",
+            "20",
+            "--speed-limit",
+            "1024",
             "--retry",
+            "2",
+            "--retry-delay",
             "2",
             "-H",
             &format!("User-Agent: weshell/{CURRENT_VERSION}"),
@@ -368,18 +516,31 @@ fn download_asset(
         .arg(dest)
         .arg(&info.asset_url)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr_stdio)
         .spawn()
         .map_err(|e| format!("无法运行 curl（{e}），请确认系统已安装 curl"))?;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                progress(info.asset_size, info.asset_size);
+                let err_detail = std::fs::read_to_string(&stderr_path)
+                    .ok()
+                    .and_then(|s| {
+                        s.lines()
+                            .rev()
+                            .find(|l| l.contains("curl:") || !l.trim().is_empty())
+                            .map(|l| l.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                let _ = std::fs::remove_file(&stderr_path);
                 if status.success() {
+                    progress(info.asset_size, info.asset_size);
                     return Ok(());
                 }
+                if !err_detail.is_empty() {
+                    return Err(format!("下载升级包失败：{err_detail}"));
+                }
                 return Err(format!(
-                    "下载升级包失败（curl 退出码 {}）",
+                    "下载升级包失败（curl 退出码 {}，请检查网络或代理设置）",
                     status.code().unwrap_or(-1)
                 ));
             }
@@ -388,7 +549,10 @@ fn download_asset(
                 progress(done, info.asset_size);
                 std::thread::sleep(Duration::from_millis(200));
             }
-            Err(e) => return Err(format!("下载升级包失败：{e}")),
+            Err(e) => {
+                let _ = std::fs::remove_file(&stderr_path);
+                return Err(format!("下载升级包失败：{e}"));
+            }
         }
     }
 }
@@ -396,7 +560,13 @@ fn download_asset(
 /// Extract the single binary from the downloaded archive (system
 /// `tar` reads both .tar.gz and .zip on macOS / Windows 10+ / Linux).
 fn extract_binary(archive: &Path, dir: &Path) -> Result<PathBuf, String> {
-    let status = Command::new("tar")
+    let mut cmd = Command::new("tar");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let status = cmd
         .arg("-xf")
         .arg(archive)
         .arg("-C")
@@ -506,6 +676,36 @@ pub fn restart_app() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_macos_scutil_proxy_detects_https_and_socks() {
+        let https_out = "\
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7890
+  HTTPSProxy : 127.0.0.1
+}";
+        assert_eq!(
+            parse_macos_scutil_proxy(https_out),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+
+        let socks_out = "\
+<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  SOCKSEnable : 1
+  SOCKSPort : 7891
+  SOCKSProxy : 127.0.0.1
+}";
+        assert_eq!(
+            parse_macos_scutil_proxy(socks_out),
+            Some("socks5h://127.0.0.1:7891".to_string())
+        );
+    }
 
     #[test]
     fn semver_ordering() {

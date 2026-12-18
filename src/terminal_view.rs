@@ -58,8 +58,10 @@ pub struct TerminalTab {
     pub closed: bool,
     pub started_at: Instant,
     pub learned_password: Option<String>,
-    pub selection: Option<((usize, usize), (usize, usize))>,
+    pub selection: Option<((i32, usize), (i32, usize))>,
     pub selecting: bool,
+    pub select_drag_pos: Option<gpui::Point<Pixels>>,
+    pub select_autoscroll_at: Option<Instant>,
     pub last_bounds: Arc<Mutex<Option<(Bounds<Pixels>, Pixels, Pixels)>>>,
     /// Active `/pattern` or `?pattern` search term captured while inside an
     /// alternate-screen app (vi / vim / less), so WeShell highlights whole
@@ -104,6 +106,8 @@ impl TerminalTab {
             learned_password: None,
             selection: None,
             selecting: false,
+            select_drag_pos: None,
+            select_autoscroll_at: None,
             last_bounds: Arc::new(Mutex::new(None)),
             vi_search_term: None,
             log_file: None,
@@ -499,7 +503,7 @@ pub struct TerminalCanvasElement {
     pub engine: Arc<Mutex<TermEngine>>,
     pub backend: BackendHandle,
     pub focus_handle: FocusHandle,
-    pub selection: Option<((usize, usize), (usize, usize))>,
+    pub selection: Option<((i32, usize), (i32, usize))>,
     pub last_bounds: Arc<Mutex<Option<(Bounds<Pixels>, Pixels, Pixels)>>>,
     pub theme_id: ThemeId,
     pub font_size_px: f32,
@@ -667,24 +671,31 @@ impl Element for TerminalCanvasElement {
 
         // Paint selection highlight if active (skip completely empty rows and
         // clamp to each row's last non-whitespace column so dragging across
-        // blank terminal space never highlights empty canvas).
+        // blank terminal space never highlights empty canvas). Selection rows
+        // are stored as absolute grid lines (`vis_row - display_offset`) so
+        // scrolling never drifts the anchor and multi-screen selection works!
         if let Some((a, b)) = self.selection {
             let ((r0, c0), (r1, c1)) = if a <= b { (a, b) } else { (b, a) };
+            let disp_off = prepaint.snapshot.display_offset as i32;
             let sel_bg = if is_light {
                 hsla(200.0 / 360.0, 0.98, 0.40, 0.18)
             } else {
                 // Same blue family as the dark accent (#0a84ff, 211°).
                 hsla(211.0 / 360.0, 0.85, 0.60, 0.28)
             };
-            for row in r0..=r1.min(prepaint.snapshot.rows.saturating_sub(1)) {
+            for row in 0..prepaint.snapshot.rows {
+                let grid_line = row as i32 - disp_off;
+                if grid_line < r0 || grid_line > r1 {
+                    continue;
+                }
                 let Some(line) = prepaint.snapshot.lines.get(row) else {
                     continue;
                 };
                 let Some(max_col) = row_content_end_col(&line.runs) else {
                     continue;
                 };
-                let cs = if row == r0 { c0 } else { 0 };
-                let raw_ce = if row == r1 {
+                let cs = if grid_line == r0 { c0 } else { 0 };
+                let raw_ce = if grid_line == r1 {
                     c1
                 } else {
                     prepaint.snapshot.cols.saturating_sub(1)
@@ -1405,8 +1416,25 @@ pub fn pixel_to_cell(
     let rel_x = (pos.x - bounds.left() - pad_x).max(px(0.0));
     let rel_y = (pos.y - bounds.top() - pad_y).max(px(0.0));
     let col = (f32::from(rel_x) / f32::from(cw)).floor() as usize;
-    let row = (f32::from(rel_y) / f32::from(lh)).floor() as usize;
+    let max_row = tab
+        .engine
+        .lock()
+        .ok()
+        .map(|e| e.rows().saturating_sub(1))
+        .unwrap_or(usize::MAX);
+    let row = ((f32::from(rel_y) / f32::from(lh)).floor() as usize).min(max_row);
     Some((row, col))
+}
+
+fn pixel_to_grid_cell(tab: &TerminalTab, pos: gpui::Point<Pixels>) -> Option<(i32, usize)> {
+    let (vis_row, col) = pixel_to_cell(tab, pos)?;
+    let offset = tab
+        .engine
+        .lock()
+        .ok()
+        .map(|e| e.display_offset() as i32)
+        .unwrap_or(0);
+    Some((vis_row as i32 - offset, col))
 }
 
 pub fn copy_selection_text(tab: &TerminalTab) -> Option<String> {
@@ -1458,7 +1486,8 @@ pub fn select_all_visible(tab: &mut TerminalTab) {
         }
     }
     if let (Some(r0), Some((r1, c1))) = (first_row, last_row) {
-        tab.selection = Some(((r0, 0), (r1, c1)));
+        let offset = snap.display_offset as i32;
+        tab.selection = Some(((r0 as i32 - offset, 0), (r1 as i32 - offset, c1)));
         tab.selecting = false;
     }
 }
@@ -1617,6 +1646,13 @@ pub fn handle_mouse_down(tab: &mut TerminalTab, event: &MouseDownEvent) {
             }
         }
         if let Some((row, col)) = pixel_to_cell(tab, event.position) {
+            let offset = tab
+                .engine
+                .lock()
+                .ok()
+                .map(|e| e.display_offset() as i32)
+                .unwrap_or(0);
+            let grid_line = row as i32 - offset;
             if event.click_count >= 3 {
                 // Triple-click: select entire non-empty line.
                 if let Ok(eng) = tab.engine.lock() {
@@ -1626,13 +1662,15 @@ pub fn handle_mouse_down(tab: &mut TerminalTab, event: &MouseDownEvent) {
                         .get(row)
                         .and_then(|l| row_content_end_col(&l.runs))
                     {
-                        tab.selection = Some(((row, 0), (row, end_col)));
+                        tab.selection = Some(((grid_line, 0), (grid_line, end_col)));
                         tab.selecting = false;
+                        tab.select_drag_pos = None;
                         return;
                     }
                 }
                 tab.selection = None;
                 tab.selecting = false;
+                tab.select_drag_pos = None;
                 return;
             }
             if event.click_count == 2 {
@@ -1644,17 +1682,21 @@ pub fn handle_mouse_down(tab: &mut TerminalTab, event: &MouseDownEvent) {
                         .get(row)
                         .and_then(|l| word_bounds_at_col(&l.runs, col))
                     {
-                        tab.selection = Some(((row, c0), (row, c1)));
+                        tab.selection = Some(((grid_line, c0), (grid_line, c1)));
                         tab.selecting = false;
+                        tab.select_drag_pos = None;
                         return;
                     }
                 }
                 tab.selection = None;
                 tab.selecting = false;
+                tab.select_drag_pos = None;
                 return;
             }
-            tab.selection = Some(((row, col), (row, col)));
+            tab.selection = Some(((grid_line, col), (grid_line, col)));
             tab.selecting = true;
+            tab.select_drag_pos = Some(event.position);
+            tab.select_autoscroll_at = None;
         }
     }
 }
@@ -1663,9 +1705,11 @@ pub fn handle_mouse_move(tab: &mut TerminalTab, event: &MouseMoveEvent) {
     if tab.selecting {
         if event.pressed_button != Some(MouseButton::Left) {
             tab.selecting = false;
+            tab.select_drag_pos = None;
             return;
         }
-        if let Some(cell) = pixel_to_cell(tab, event.position) {
+        tab.select_drag_pos = Some(event.position);
+        if let Some(cell) = pixel_to_grid_cell(tab, event.position) {
             if let Some((start, _)) = tab.selection {
                 tab.selection = Some((start, cell));
             }
@@ -1675,11 +1719,65 @@ pub fn handle_mouse_move(tab: &mut TerminalTab, event: &MouseMoveEvent) {
 
 pub fn handle_mouse_up(tab: &mut TerminalTab, _event: &MouseUpEvent) {
     tab.selecting = false;
+    tab.select_drag_pos = None;
+    tab.select_autoscroll_at = None;
     if let Some((a, b)) = tab.selection {
         if a == b {
             tab.selection = None;
         }
     }
+}
+
+/// Auto-scroll the terminal viewport when the user drags a text selection past
+/// the top or bottom edge of the pane (iTerm2 / Ghostty / VS Code behavior).
+/// Returns `true` when the viewport scrolled and the selection endpoint moved.
+pub fn auto_scroll_selection(tab: &mut TerminalTab) -> bool {
+    if !tab.selecting {
+        return false;
+    }
+    let Some(pos) = tab.select_drag_pos else {
+        return false;
+    };
+    let Some((bounds, _, lh)) = tab.last_bounds.lock().ok().and_then(|g| *g) else {
+        return false;
+    };
+    let y = f32::from(pos.y);
+    let top = f32::from(bounds.top()) + 8.0;
+    let bottom = f32::from(bounds.bottom()) - 8.0;
+    let delta_lines = if y < top {
+        let over = (top - y) / f32::from(lh).max(12.0);
+        (over.ceil() as i32).clamp(1, 5)
+    } else if y > bottom {
+        let over = (y - bottom) / f32::from(lh).max(12.0);
+        -((over.ceil() as i32).clamp(1, 5))
+    } else {
+        return false;
+    };
+
+    if let Some(at) = tab.select_autoscroll_at {
+        if at.elapsed() < std::time::Duration::from_millis(45) {
+            return false;
+        }
+    }
+    tab.select_autoscroll_at = Some(Instant::now());
+
+    if let Ok(mut eng) = tab.engine.lock() {
+        let before = eng.display_offset();
+        eng.scroll(delta_lines);
+        let after = eng.display_offset();
+        if before == after {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    if let Some(cell) = pixel_to_grid_cell(tab, pos) {
+        if let Some((start, _)) = tab.selection {
+            tab.selection = Some((start, cell));
+        }
+    }
+    true
 }
 
 pub fn handle_scroll_wheel(tab: &mut TerminalTab, event: &ScrollEvent) {
@@ -1714,6 +1812,16 @@ pub fn handle_scroll_wheel(tab: &mut TerminalTab, event: &ScrollEvent) {
             tab.write_str(&out);
         } else if let Ok(mut eng) = tab.engine.lock() {
             eng.scroll(delta_lines);
+        }
+        // If user is actively drag-selecting while scrolling with wheel/trackpad,
+        // keep extending the selection endpoint to stay under the cursor.
+        if tab.selecting {
+            tab.select_drag_pos = Some(event.position);
+            if let Some(cell) = pixel_to_grid_cell(tab, event.position) {
+                if let Some((start, _)) = tab.selection {
+                    tab.selection = Some((start, cell));
+                }
+            }
         }
     }
 }
