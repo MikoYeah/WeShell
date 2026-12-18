@@ -103,6 +103,7 @@ fn lerp_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
 }
 /// Tab-strip left padding: clears the traffic lights when windowed;
 /// hugs the edge in fullscreen, where macOS hides the traffic lights.
+#[cfg(target_os = "macos")]
 const TAB_PAD_WINDOWED: f32 = 78.0;
 const TAB_PAD_FULLSCREEN: f32 = 12.0;
 const SIDEBAR_WIDTH: f32 = 252.0;
@@ -111,10 +112,18 @@ const BOTTOM_PANEL_HEIGHT: f32 = 300.0;
 
 /// Target left padding of the tab strip for the current window state.
 fn tab_strip_padding_px(fullscreen: bool) -> f32 {
-    if fullscreen {
+    #[cfg(target_os = "macos")]
+    {
+        if fullscreen {
+            TAB_PAD_FULLSCREEN
+        } else {
+            TAB_PAD_WINDOWED
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = fullscreen;
         TAB_PAD_FULLSCREEN
-    } else {
-        TAB_PAD_WINDOWED
     }
 }
 
@@ -17063,7 +17072,105 @@ impl Render for WeShellApp {
                 },
             ));
 
-        let titlebar = div()
+        #[cfg(not(target_os = "macos"))]
+        let win_controls = {
+            let maximized = window.is_maximized();
+            div()
+                .h_full()
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .w(px(1.0))
+                        .h(px(16.0))
+                        .mr_1()
+                        .bg(p.border_subtle),
+                )
+                .child(
+                    div()
+                        .id("win-ctrl-min")
+                        .w(px(40.0))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.bg_hover))
+                        .on_click(cx.listener(|_, _, window, _| {
+                            window.minimize_window();
+                        }))
+                        .child(div().w(px(10.0)).h(px(1.2)).bg(p.text_secondary)),
+                )
+                .child(
+                    div()
+                        .id("win-ctrl-max")
+                        .w(px(40.0))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.bg_hover))
+                        .on_click(cx.listener(|_, _, window, _| {
+                            window.zoom_window();
+                        }))
+                        .child(if maximized {
+                            div()
+                                .relative()
+                                .size(px(10.0))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .right_0()
+                                        .size(px(8.0))
+                                        .border_1()
+                                        .border_color(p.text_secondary),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .bottom_0()
+                                        .left_0()
+                                        .size(px(8.0))
+                                        .bg(p.bg_titlebar)
+                                        .border_1()
+                                        .border_color(p.text_secondary),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .size(px(9.5))
+                                .border_1()
+                                .border_color(p.text_secondary)
+                                .into_any_element()
+                        }),
+                )
+                .child(
+                    div()
+                        .id("win-ctrl-close")
+                        .w(px(44.0))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_color(p.text_secondary)
+                        .hover(|s| s.bg(c(0xe81123ff)).text_color(c(0xffffffff)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.settings_open {
+                                this.commit_download_dir_text();
+                            }
+                            window.remove_window();
+                            cx.quit();
+                        }))
+                        .text_size(px(13.0))
+                        .child("✕"),
+                )
+        };
+
+        let mut titlebar = div()
             .h(px(38.0))
             .w_full()
             .flex()
@@ -17073,6 +17180,10 @@ impl Render for WeShellApp {
             .border_color(p.border_subtle)
             .child(tab_strip)
             .child(right_toolbar);
+        #[cfg(not(target_os = "macos"))]
+        {
+            titlebar = titlebar.child(win_controls);
+        }
 
         // Main center area (Welcome OR Split Terminal / Per-Pane Finder Panes)
         let main_area = if let Some(group) = self.tabs.get(self.active_tab) {
@@ -18081,7 +18192,10 @@ fn open_main_window(cx: &mut App) {
             titlebar: Some(TitlebarOptions {
                 title: Some("WeShell".into()),
                 appears_transparent: true,
+                #[cfg(target_os = "macos")]
                 traffic_light_position: Some(point(px(14.0), px(11.0))),
+                #[cfg(not(target_os = "macos"))]
+                traffic_light_position: None,
             }),
             ..Default::default()
         },
@@ -18144,11 +18258,19 @@ mod tests {
 
     #[test]
     fn tab_strip_padding_clears_traffic_lights_only_when_windowed() {
-        assert_eq!(tab_strip_padding_px(false), 78.0);
-        assert_eq!(tab_strip_padding_px(true), 12.0);
-        // Fullscreen padding must be smaller than the windowed one, so
-        // the strip actually slides left when entering fullscreen.
-        assert!(tab_strip_padding_px(true) < tab_strip_padding_px(false));
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(tab_strip_padding_px(false), 78.0);
+            assert_eq!(tab_strip_padding_px(true), 12.0);
+            // Fullscreen padding must be smaller than the windowed one, so
+            // the strip actually slides left when entering fullscreen.
+            assert!(tab_strip_padding_px(true) < tab_strip_padding_px(false));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(tab_strip_padding_px(false), 12.0);
+            assert_eq!(tab_strip_padding_px(true), 12.0);
+        }
     }
 
     #[test]
