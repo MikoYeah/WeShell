@@ -322,6 +322,56 @@ impl TerminalTab {
         })
     }
 
+    /// Extract recent commands and output tokens (filenames/dirs) visible above
+    /// the current prompt line in this pane, enabling context-aware ghost
+    /// completion even on bare remote servers without SFTP open.
+    pub fn recent_context_hints(&self) -> (Vec<String>, Vec<String>) {
+        let Ok(eng) = self.engine.lock() else {
+            return (Vec::new(), Vec::new());
+        };
+        let snap = eng.snapshot(ThemeId::MacOsLight);
+        if snap.alt_screen || snap.display_offset > 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let mut recent_cmds = Vec::new();
+        let mut recent_tokens = Vec::new();
+        let mut seen_cmds = std::collections::HashSet::new();
+        let mut seen_toks = std::collections::HashSet::new();
+
+        for row in snap.lines.iter().take(snap.cursor_row).rev() {
+            let text: String = row.runs.iter().map(|r| r.text.as_str()).collect();
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(cmd) = extract_prompt_input(&text, text.chars().count()) {
+                if cmd.len() >= 2 && seen_cmds.insert(cmd.clone()) {
+                    recent_cmds.push(cmd);
+                }
+            } else {
+                for tok in trimmed.split_whitespace() {
+                    let clean = tok.trim_matches(|c: char| matches!(c, '\'' | '"' | ',' | ';'));
+                    if clean.len() >= 2
+                        && clean.len() <= 80
+                        && !clean.starts_with("http://")
+                        && !clean.starts_with("https://")
+                        && !clean.ends_with(':')
+                        && seen_toks.insert(clean.to_string())
+                    {
+                        recent_tokens.push(clean.to_string());
+                        if recent_tokens.len() >= 120 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if recent_cmds.len() >= 30 && recent_tokens.len() >= 120 {
+                break;
+            }
+        }
+        (recent_cmds, recent_tokens)
+    }
+
     pub fn write_bytes(&self, bytes: Vec<u8>) {
         if !self.closed {
             self.backend.write_bytes(bytes);
@@ -462,6 +512,9 @@ pub struct TerminalCanvasElement {
     pub active_search_match: Option<usize>,
     /// Active keyword highlight rules (ERROR / WARN / SUCCESS …).
     pub highlight_rules: Vec<crate::config::HighlightRule>,
+    /// Inline ghost-text autosuggestion suffix painted directly after the cursor
+    /// (Fish / zsh-autosuggestions / Cursor Tab style).
+    pub ghost_suffix: Option<String>,
 }
 
 pub struct TerminalPrepaint {
@@ -937,6 +990,59 @@ impl Element for TerminalCanvasElement {
                     x
                 };
                 let _ = shaped.paint(point(draw_x, y), lh, TextAlign::Left, None, window, cx);
+            }
+        }
+
+        // Paint inline ghost-text autosuggestion directly after the cursor
+        // in the exact terminal monospace font & baseline (Fish / Cursor Tab style).
+        if !composing
+            && focused
+            && cursor_visible_now
+            && !prepaint.snapshot.alt_screen
+            && prepaint.snapshot.display_offset == 0
+        {
+            if let Some(ghost) = self.ghost_suffix.as_deref().filter(|g| !g.is_empty()) {
+                let x = origin_x + cw * prepaint.snapshot.cursor_col as f32;
+                let y = origin_y + lh * prepaint.snapshot.cursor_row as f32;
+                let avail = (bounds.right() - x - px(6.0)).max(px(0.0));
+                if avail > cw {
+                    let ghost_color = if is_light {
+                        hsla(0.0, 0.0, 0.48, 0.56)
+                    } else {
+                        hsla(0.0, 0.0, 0.68, 0.44)
+                    };
+                    let mut text = ghost.to_string();
+                    loop {
+                        let text_run = TextRun {
+                            len: text.len(),
+                            font: prepaint.mono_font.clone(),
+                            color: ghost_color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let shaped = window.text_system().shape_line(
+                            SharedString::from(text.as_str()),
+                            prepaint.font_size,
+                            &[text_run],
+                            None,
+                        );
+                        if shaped.width <= avail || text.is_empty() {
+                            if !text.is_empty() {
+                                let _ = shaped.paint(
+                                    point(x, y),
+                                    lh,
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            break;
+                        }
+                        text.pop();
+                    }
+                }
             }
         }
 

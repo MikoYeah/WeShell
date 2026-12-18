@@ -12628,7 +12628,7 @@ fn file_cells(
                             .child(divider())
                             .child(row(
                                 "终端输入联想补全",
-                                "输入命令时实时联想历史命令、命令片段、目录路径与常用运维指令（按 → 补全）。",
+                                "行内灰色虚字实时联想历史命令、当前会话上下文与目录路径（按 Tab 或 → 一键补全，⌥→ 逐词补全）。",
                                 make_switch(
                                     "pref-autosuggest",
                                     self.autosuggest_enabled,
@@ -13375,6 +13375,18 @@ fn file_cells(
                     None
                 };
 
+                let ghost_suffix = if is_active_pane
+                    && self.autosuggest_enabled
+                    && !self.term_search_open
+                    && !self.any_overlay_open()
+                    && self.active_input.is_none()
+                    && !self.pane_finders.contains_key(&pane.id)
+                {
+                    self.active_ghost_suffix(pane)
+                } else {
+                    None
+                };
+
                 let canvas = TerminalCanvasElement {
                     engine: pane.engine.clone(),
                     backend: pane.backend.clone(),
@@ -13409,6 +13421,7 @@ fn file_cells(
                     } else {
                         Vec::new()
                     },
+                    ghost_suffix,
                 };
 
                 div()
@@ -13422,14 +13435,8 @@ fn file_cells(
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .when(multi_pane, |el| {
-                        el.border_1().border_color(if pane_drop_here.is_some() {
-                            p.accent
-                        } else if is_active_pane {
-                            p.accent_border
-                        } else {
-                            p.border_subtle
-                        })
+                    .when(multi_pane && pane_drop_here.is_some(), |el| {
+                        el.border_1().border_color(p.accent)
                     })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -14155,26 +14162,6 @@ fn file_cells(
                                 .relative()
                                 .overflow_hidden()
                                 .child(canvas)
-                                .when(
-                                    is_active_pane
-                                        && self.autosuggest_enabled
-                                        && !self.term_search_open
-                                        && !self.any_overlay_open()
-                                        && self.active_input.is_none(),
-                                    |el| {
-                                        if let Some(popup) = self.render_autosuggest_popup(
-                                            pane,
-                                            extent_w,
-                                            extent_h,
-                                            p,
-                                            cx,
-                                        ) {
-                                            el.child(popup)
-                                        } else {
-                                            el
-                                        }
-                                    },
-                                )
                                 .when(is_active_pane && self.term_search_open, |el| {
                                     el.child(self.render_term_search_bar(p, cx))
                                 })
@@ -14701,77 +14688,111 @@ fn file_cells(
                     SplitDir::Vertical => extent_h.max(120.0),
                 };
 
+                // Seamless 1px hairline divider visually, with an invisible 7px
+                // interactive hit strip centered on top so resizing is effortless
+                // without any ugly double-border gap between split panes.
                 let divider = match dir {
                     SplitDir::Horizontal => div()
-                        .id(SharedString::from(format!("split-div-h-{tab_idx}-{path_key}")))
-                        .w(px(6.0))
+                        .relative()
+                        .w(px(1.0))
                         .h_full()
                         .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_col_resize()
-                        .hover(|s| s.bg(p.accent_soft))
-                        .when(is_resizing, |el| el.bg(p.accent_soft))
+                        .bg(if is_resizing {
+                            p.accent
+                        } else {
+                            p.border_subtle
+                        })
                         .child(
                             div()
-                                .w(px(if is_resizing { 2.0 } else { 1.0 }))
-                                .h_full()
-                                .bg(if is_resizing {
-                                    p.accent
-                                } else {
-                                    p.border_subtle
+                                .id(SharedString::from(format!("split-div-h-{tab_idx}-{path_key}")))
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(px(-3.0))
+                                .w(px(7.0))
+                                .cursor_col_resize()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(p.accent_soft))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        if ev.click_count >= 2 {
+                                            if let Some(g) = this.tabs.get_mut(tab_idx) {
+                                                g.root.set_split_ratio(&drag_path, 0.5);
+                                            }
+                                            this.split_resize = None;
+                                            cx.notify();
+                                            return;
+                                        }
+                                        this.split_resize = Some(SplitResizeState {
+                                            tab_idx,
+                                            path: drag_path.clone(),
+                                            dir: split_dir,
+                                            start_pos: f32::from(ev.position.x),
+                                            start_ratio: r,
+                                            extent_px: axis_extent,
+                                        });
+                                        cx.notify();
+                                    }),
+                                )
+                                .when(is_resizing, |el| {
+                                    el.child(div().w(px(2.0)).h_full().bg(p.accent))
                                 }),
                         ),
                     SplitDir::Vertical => div()
-                        .id(SharedString::from(format!("split-div-v-{tab_idx}-{path_key}")))
-                        .h(px(6.0))
+                        .relative()
+                        .h(px(1.0))
                         .w_full()
                         .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_row_resize()
-                        .hover(|s| s.bg(p.accent_soft))
-                        .when(is_resizing, |el| el.bg(p.accent_soft))
+                        .bg(if is_resizing {
+                            p.accent
+                        } else {
+                            p.border_subtle
+                        })
                         .child(
                             div()
-                                .h(px(if is_resizing { 2.0 } else { 1.0 }))
-                                .w_full()
-                                .bg(if is_resizing {
-                                    p.accent
-                                } else {
-                                    p.border_subtle
+                                .id(SharedString::from(format!("split-div-v-{tab_idx}-{path_key}")))
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top(px(-3.0))
+                                .h(px(7.0))
+                                .cursor_row_resize()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(p.accent_soft))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        if ev.click_count >= 2 {
+                                            if let Some(g) = this.tabs.get_mut(tab_idx) {
+                                                g.root.set_split_ratio(&drag_path, 0.5);
+                                            }
+                                            this.split_resize = None;
+                                            cx.notify();
+                                            return;
+                                        }
+                                        this.split_resize = Some(SplitResizeState {
+                                            tab_idx,
+                                            path: drag_path.clone(),
+                                            dir: split_dir,
+                                            start_pos: f32::from(ev.position.y),
+                                            start_ratio: r,
+                                            extent_px: axis_extent,
+                                        });
+                                        cx.notify();
+                                    }),
+                                )
+                                .when(is_resizing, |el| {
+                                    el.child(div().h(px(2.0)).w_full().bg(p.accent))
                                 }),
                         ),
-                }
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        if ev.click_count >= 2 {
-                            if let Some(g) = this.tabs.get_mut(tab_idx) {
-                                g.root.set_split_ratio(&drag_path, 0.5);
-                            }
-                            this.split_resize = None;
-                            cx.notify();
-                            return;
-                        }
-                        let start_pos = match split_dir {
-                            SplitDir::Horizontal => f32::from(ev.position.x),
-                            SplitDir::Vertical => f32::from(ev.position.y),
-                        };
-                        this.split_resize = Some(SplitResizeState {
-                            tab_idx,
-                            path: drag_path.clone(),
-                            dir: split_dir,
-                            start_pos,
-                            start_ratio: r,
-                            extent_px: axis_extent,
-                        });
-                        cx.notify();
-                    }),
-                );
+                };
 
                 match dir {
                     SplitDir::Horizontal => div()
@@ -14864,8 +14885,32 @@ fn file_cells(
         let _ = save_command_history(&self.command_history);
     }
 
-    /// Rank up to 5 autosuggestions for the command prefix currently being typed
-    /// at the active shell prompt: History > Snippets > Local/Remote Paths > Ops Dict.
+    /// Return the single best inline ghost-text suffix for the active pane,
+    /// or `None` when dismissed / no match.
+    fn active_ghost_suffix(&self, pane: &TerminalTab) -> Option<String> {
+        let ctx = pane.current_prompt_input()?;
+        if self.suggest_dismissed_input.as_deref() == Some(ctx.input.as_str()) {
+            return None;
+        }
+        let suggestions = self.compute_terminal_suggestions(pane, &ctx.input);
+        if suggestions.is_empty() {
+            return None;
+        }
+        let idx = if self.suggest_last_input == ctx.input {
+            self.suggest_selected.min(suggestions.len() - 1)
+        } else {
+            0
+        };
+        Some(suggestions[idx].suffix.clone())
+    }
+
+    /// Rank up to 5 inline ghost autosuggestions for the command prefix being typed:
+    /// 1. Current pane's recent session commands (highest context relevance)
+    /// 2. Live terminal output tokens (files/dirs just printed by `ls`, etc.)
+    /// 3. Persisted history (WeShell + imported `~/.zsh_history` & `~/.bash_history`)
+    /// 4. Saved Snippets
+    /// 5. Local / Remote SFTP directory entries
+    /// 6. Curated built-in ops commands
     fn compute_terminal_suggestions(
         &self,
         pane: &TerminalTab,
@@ -14891,14 +14936,37 @@ fn file_cells(
             out.len() >= 5
         };
 
-        // 1. Persisted command history (most recent first)
+        let (recent_cmds, recent_tokens) = pane.recent_context_hints();
+
+        // 1. Commands recently run in THIS exact terminal pane
+        for cmd in &recent_cmds {
+            if push_cand(cmd.clone(), "会话", None) {
+                return out;
+            }
+        }
+
+        // 2. Context-aware argument completion from recent terminal output (e.g. `ls` -> `cd ap`)
+        if let Some((head, arg)) = input.rsplit_once(' ') {
+            if !arg.is_empty() && !arg.starts_with('-') {
+                for tok in &recent_tokens {
+                    if tok.starts_with(arg) && tok.len() > arg.len() {
+                        let full = format!("{head} {tok}");
+                        if push_cand(full, "上下文", None) {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Persisted command history (WeShell + imported zsh/bash history)
         for cmd in &self.command_history {
             if push_cand(cmd.clone(), "历史", None) {
                 return out;
             }
         }
 
-        // 2. Saved command snippets
+        // 4. Saved command snippets
         for snip in &self.snippets {
             let cmd = snip.command.trim().to_string();
             if push_cand(cmd, "片段", Some(snip.title.clone())) {
@@ -14906,7 +14974,7 @@ fn file_cells(
             }
         }
 
-        // 3. Path / filename completion when typing an argument (e.g. `cd /opt/b`, `cat 226`)
+        // 5. Local / Remote SFTP directory entries
         if let Some((head, arg)) = input.rsplit_once(' ') {
             if !arg.is_empty() && !arg.starts_with('-') {
                 if pane.profile.kind == SessionKind::LocalShell {
@@ -14949,7 +15017,6 @@ fn file_cells(
                         }
                     }
                 } else if !arg.contains('/') {
-                    // SSH: suggest matching filenames from known SFTP / Finder listing
                     let entries: &[RemoteEntry] = self
                         .pane_finders
                         .get(&pane.id)
@@ -14968,7 +15035,7 @@ fn file_cells(
             }
         }
 
-        // 4. Built-in high-frequency ops & Linux commands
+        // 6. Built-in high-frequency ops & Linux commands
         for &cmd in BUILTIN_OPS_COMMANDS {
             if push_cand(cmd.to_string(), "常用", None) {
                 return out;
@@ -14978,173 +15045,29 @@ fn file_cells(
         out
     }
 
-    /// Floating cursor-anchored command autosuggestion popup (Warp / WindTerm style).
-    fn render_autosuggest_popup(
-        &self,
-        pane: &TerminalTab,
-        pane_w: f32,
-        pane_h: f32,
-        p: AppTheme,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
-        let ctx = pane.current_prompt_input()?;
-        if self.suggest_dismissed_input.as_deref() == Some(ctx.input.as_str()) {
-            return None;
+    /// Take the next word / path segment from a ghost suffix for `⌥→` partial accept.
+    fn next_ghost_word(suffix: &str) -> String {
+        let mut end = 0usize;
+        let mut saw_non_sep = false;
+        for (idx, ch) in suffix.char_indices() {
+            let is_sep = ch.is_whitespace() || ch == '/' || ch == '-' || ch == '_';
+            if is_sep && saw_non_sep {
+                // Include trailing `/` so path segments feel natural (`foo/`).
+                if ch == '/' {
+                    end = idx + ch.len_utf8();
+                }
+                break;
+            }
+            if !is_sep {
+                saw_non_sep = true;
+            }
+            end = idx + ch.len_utf8();
         }
-        let suggestions = self.compute_terminal_suggestions(pane, &ctx.input);
-        if suggestions.is_empty() {
-            return None;
-        }
-
-        let sel_idx = if self.suggest_last_input == ctx.input {
-            self.suggest_selected.min(suggestions.len() - 1)
+        if end == 0 {
+            suffix.to_string()
         } else {
-            0
-        };
-        let popup_w = 340.0_f32.min((pane_w - 20.0).max(200.0));
-        let est_h = (suggestions.len() as f32) * 28.0 + 28.0;
-        let cursor_y = (ctx.cursor_row as f32) * ctx.cell_h + 10.0;
-        let below_y = cursor_y + ctx.cell_h + 6.0;
-        let top_y = if below_y + est_h + 12.0 > pane_h {
-            (cursor_y - est_h - 6.0).max(8.0)
-        } else {
-            below_y
-        };
-        let prompt_x = ((ctx.cursor_col.saturating_sub(ctx.input.chars().count())) as f32)
-            * ctx.cell_w
-            + 10.0;
-        let left_x = prompt_x.clamp(10.0, (pane_w - popup_w - 10.0).max(10.0));
-
-        let mut list = div().flex().flex_col().gap(px(1.0));
-        for (idx, item) in suggestions.into_iter().enumerate() {
-            let is_sel = idx == sel_idx;
-            let matched = ctx.input.clone();
-            let suffix = item.suffix.clone();
-            let suffix_click = item.suffix.clone();
-            let source = item.source;
-            let detail = item.detail;
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("autosuggest-row-{idx}")))
-                    .h(px(27.0))
-                    .px(px(8.0))
-                    .rounded(px(5.0))
-                    .bg(if is_sel {
-                        p.accent_soft
-                    } else {
-                        c(0x00000000)
-                    })
-                    .hover(|s| s.bg(p.bg_hover))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            if let Some(group) = this.tabs.get_mut(this.active_tab) {
-                                if let Some(pane) = group.active_pane_mut() {
-                                    pane.write_bytes(suffix_click.as_bytes().to_vec());
-                                }
-                            }
-                            this.suggest_selected = 0;
-                            this.suggest_dismissed_input = None;
-                            this.focus_handle.focus(window, cx);
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .flex()
-                            .items_center()
-                            .font_family("Menlo")
-                            .text_size(px(12.0))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if is_sel { p.accent } else { p.text_primary })
-                                    .child(matched),
-                            )
-                            .child(
-                                div()
-                                    .text_color(p.text_secondary)
-                                    .child(suffix),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .when_some(detail, |el, d| {
-                                el.child(
-                                    div()
-                                        .max_w(px(88.0))
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .truncate()
-                                        .text_size(px(10.0))
-                                        .text_color(p.text_muted)
-                                        .child(d),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(p.bg_elevated)
-                                    .text_size(px(9.5))
-                                    .text_color(p.text_muted)
-                                    .child(source),
-                            ),
-                    ),
-            );
+            suffix[..end].to_string()
         }
-
-        let footer = div()
-            .mt(px(3.0))
-            .pt(px(4.0))
-            .px(px(6.0))
-            .border_t_1()
-            .border_color(p.border_subtle)
-            .flex()
-            .items_center()
-            .justify_between()
-            .text_size(px(10.0))
-            .text_color(p.text_muted)
-            .child("→ 补全 · ⌥↑↓ 切换 · Esc 隐藏")
-            .child("点击直接填充");
-
-        Some(
-            div()
-                .id("term-autosuggest-popup")
-                .absolute()
-                .top(px(top_y))
-                .left(px(left_x))
-                .w(px(popup_w))
-                .p(px(5.0))
-                .rounded(px(8.0))
-                .bg(p.bg_surface)
-                .border_1()
-                .border_color(p.border_strong)
-                .shadow_lg()
-                .flex()
-                .flex_col()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .child(list)
-                .child(footer)
-                .into_any_element(),
-        )
     }
 
     /// Floating editor-grade `⌘F` search bar anchored top-right of the active
@@ -17700,9 +17623,12 @@ impl Render for WeShellApp {
                     return;
                 }
 
-                // Terminal autosuggestions: capture submitted command history on Enter,
-                // accept top/selected suggestion on `→`, cycle on `⌥↑`/`⌥↓` or `Ctrl+P`/`Ctrl+N`,
-                // and dismiss on `Esc` — while keeping `Tab` 100% native for remote bash/zsh completion!
+                // Inline ghost-text autosuggestions (Fish / zsh-autosuggestions / Cursor Tab style):
+                // - `Tab` or `→`: accept the entire inline ghost suggestion
+                // - `⌥→`: accept one word / path segment at a time
+                // - `⌥↑` / `⌥↓` (or `Ctrl+P` / `Ctrl+N`): cycle alternative ghost suggestions inline
+                // - `Esc`: dismiss ghost text for this input (next `Tab` passes through natively)
+                // - `Enter`: record submitted command into persisted history
                 if this.autosuggest_enabled && !this.term_search_open {
                     let prompt_ctx = this
                         .tabs
@@ -17731,7 +17657,7 @@ impl Render for WeShellApp {
                                 .unwrap_or_default();
                             if !suggestions.is_empty() {
                                 let idx = this.suggest_selected.min(suggestions.len() - 1);
-                                if key == "right"
+                                if (key == "tab" || key == "right")
                                     && !mods.control
                                     && !mods.alt
                                     && !mods.platform
@@ -17746,6 +17672,19 @@ impl Render for WeShellApp {
                                         pane.write_bytes(suffix.into_bytes());
                                     }
                                     this.suggest_selected = 0;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                    return;
+                                }
+                                if key == "right" && mods.alt && !mods.control && !mods.platform {
+                                    let chunk = Self::next_ghost_word(&suggestions[idx].suffix);
+                                    if let Some(pane) = this
+                                        .tabs
+                                        .get_mut(this.active_tab)
+                                        .and_then(|g| g.active_pane_mut())
+                                    {
+                                        pane.write_bytes(chunk.into_bytes());
+                                    }
                                     cx.stop_propagation();
                                     cx.notify();
                                     return;

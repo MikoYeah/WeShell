@@ -944,11 +944,63 @@ fn command_history_path() -> PathBuf {
     base.join("weshell").join("history.json")
 }
 
-pub fn load_command_history() -> Vec<String> {
-    let Ok(data) = fs::read_to_string(command_history_path()) else {
+fn is_sensitive_command(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("api_key")
+        || lower.contains("ghp_")
+        || lower.contains("gho_")
+}
+
+/// Read recent shell commands from `~/.zsh_history` and `~/.bash_history`
+/// (most recent first, stripping zsh extended `: timestamp:0;` prefixes).
+fn import_shell_history_files(limit: usize) -> Vec<String> {
+    let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
-    serde_json::from_str(&data).unwrap_or_default()
+    let mut out = Vec::new();
+    for file in [".zsh_history", ".bash_history"] {
+        let Ok(bytes) = fs::read(home.join(file)) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        for raw in text.lines().rev() {
+            let line = if let Some(rest) = raw.strip_prefix(": ") {
+                rest.split_once(';').map(|(_, c)| c).unwrap_or(raw)
+            } else {
+                raw
+            };
+            let cmd = line.trim();
+            if cmd.len() < 2 || cmd.len() > 240 || cmd.contains('\n') || is_sensitive_command(cmd) {
+                continue;
+            }
+            out.push(cmd.to_string());
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub fn load_command_history() -> Vec<String> {
+    let mut merged: Vec<String> = fs::read_to_string(command_history_path())
+        .ok()
+        .and_then(|data| serde_json::from_str::<Vec<String>>(&data).ok())
+        .unwrap_or_default();
+    let mut seen: std::collections::HashSet<String> = merged.iter().cloned().collect();
+    for cmd in import_shell_history_files(800) {
+        if seen.insert(cmd.clone()) {
+            merged.push(cmd);
+        }
+        if merged.len() >= 1000 {
+            break;
+        }
+    }
+    merged
 }
 
 pub fn save_command_history(history: &[String]) -> anyhow::Result<()> {
