@@ -939,9 +939,11 @@ pub fn save_profiles(profiles: &[SessionProfile]) -> anyhow::Result<()> {
 }
 
 /// Persisted shell command history for terminal autosuggestions (`history.json`).
+/// Persisted shell command history keyed by host (`"local"` or `"user@host:port"`),
+/// so local macOS `~/.zsh_history` never pollutes remote Linux SSH servers.
 fn command_history_path() -> PathBuf {
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join("weshell").join("history.json")
+    base.join("weshell").join("history_by_host.json")
 }
 
 fn is_sensitive_command(cmd: &str) -> bool {
@@ -955,9 +957,10 @@ fn is_sensitive_command(cmd: &str) -> bool {
         || lower.contains("gho_")
 }
 
-/// Read recent shell commands from `~/.zsh_history` and `~/.bash_history`
+/// Read recent shell commands from local `~/.zsh_history` and `~/.bash_history`
 /// (most recent first, stripping zsh extended `: timestamp:0;` prefixes).
-fn import_shell_history_files(limit: usize) -> Vec<String> {
+/// Used ONLY for Local Shell panes — never leaked onto remote SSH servers.
+fn import_local_shell_history(limit: usize) -> Vec<String> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
@@ -986,29 +989,34 @@ fn import_shell_history_files(limit: usize) -> Vec<String> {
     out
 }
 
-pub fn load_command_history() -> Vec<String> {
-    let mut merged: Vec<String> = fs::read_to_string(command_history_path())
-        .ok()
-        .and_then(|data| serde_json::from_str::<Vec<String>>(&data).ok())
-        .unwrap_or_default();
-    let mut seen: std::collections::HashSet<String> = merged.iter().cloned().collect();
-    for cmd in import_shell_history_files(800) {
+pub fn load_command_history_map() -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut map: std::collections::BTreeMap<String, Vec<String>> =
+        fs::read_to_string(command_history_path())
+            .ok()
+            .and_then(|data| serde_json::from_str(&data).ok())
+            .unwrap_or_default();
+
+    let local_entry = map.entry("local".to_string()).or_default();
+    let mut seen: std::collections::HashSet<String> = local_entry.iter().cloned().collect();
+    for cmd in import_local_shell_history(600) {
         if seen.insert(cmd.clone()) {
-            merged.push(cmd);
+            local_entry.push(cmd);
         }
-        if merged.len() >= 1000 {
+        if local_entry.len() >= 800 {
             break;
         }
     }
-    merged
+    map
 }
 
-pub fn save_command_history(history: &[String]) -> anyhow::Result<()> {
+pub fn save_command_history_map(
+    map: &std::collections::BTreeMap<String, Vec<String>>,
+) -> anyhow::Result<()> {
     let path = command_history_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_string_pretty(history)?;
+    let json = serde_json::to_string_pretty(map)?;
     fs::write(path, json)?;
     Ok(())
 }

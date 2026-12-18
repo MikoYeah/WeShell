@@ -322,54 +322,51 @@ impl TerminalTab {
         })
     }
 
-    /// Extract recent commands and output tokens (filenames/dirs) visible above
-    /// the current prompt line in this pane, enabling context-aware ghost
-    /// completion even on bare remote servers without SFTP open.
-    pub fn recent_context_hints(&self) -> (Vec<String>, Vec<String>) {
+    /// Extract recent commands run in THIS pane that did NOT immediately fail
+    /// on the next line (filters out `Not a directory`, `No such file`,
+    /// `command not found`, `Permission denied`, etc.).
+    pub fn recent_successful_commands(&self) -> Vec<String> {
         let Ok(eng) = self.engine.lock() else {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         };
         let snap = eng.snapshot(ThemeId::MacOsLight);
         if snap.alt_screen || snap.display_offset > 0 {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         }
-        let mut recent_cmds = Vec::new();
-        let mut recent_tokens = Vec::new();
-        let mut seen_cmds = std::collections::HashSet::new();
-        let mut seen_toks = std::collections::HashSet::new();
+        let row_texts: Vec<String> = snap
+            .lines
+            .iter()
+            .take(snap.cursor_row)
+            .map(|r| r.runs.iter().map(|run| run.text.as_str()).collect::<String>())
+            .collect();
 
-        for row in snap.lines.iter().take(snap.cursor_row).rev() {
-            let text: String = row.runs.iter().map(|r| r.text.as_str()).collect();
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
+        let mut recent_cmds = Vec::new();
+        let mut seen_cmds = std::collections::HashSet::new();
+
+        for i in (0..row_texts.len()).rev() {
+            let text = &row_texts[i];
+            let Some(cmd) = extract_prompt_input(text, text.chars().count()) else {
+                continue;
+            };
+            if cmd.len() < 2 {
                 continue;
             }
-            if let Some(cmd) = extract_prompt_input(&text, text.chars().count()) {
-                if cmd.len() >= 2 && seen_cmds.insert(cmd.clone()) {
-                    recent_cmds.push(cmd);
-                }
-            } else {
-                for tok in trimmed.split_whitespace() {
-                    let clean = tok.trim_matches(|c: char| matches!(c, '\'' | '"' | ',' | ';'));
-                    if clean.len() >= 2
-                        && clean.len() <= 80
-                        && !clean.starts_with("http://")
-                        && !clean.starts_with("https://")
-                        && !clean.ends_with(':')
-                        && seen_toks.insert(clean.to_string())
-                    {
-                        recent_tokens.push(clean.to_string());
-                        if recent_tokens.len() >= 120 {
-                            break;
-                        }
-                    }
-                }
+            // Check the immediate output line(s) right after this command: if
+            // the shell reported an error, never suggest this failed command!
+            let failed = row_texts
+                .get(i + 1)
+                .is_some_and(|next| is_shell_error_line(next));
+            if failed {
+                continue;
             }
-            if recent_cmds.len() >= 30 && recent_tokens.len() >= 120 {
-                break;
+            if seen_cmds.insert(cmd.clone()) {
+                recent_cmds.push(cmd);
+                if recent_cmds.len() >= 30 {
+                    break;
+                }
             }
         }
-        (recent_cmds, recent_tokens)
+        recent_cmds
     }
 
     pub fn write_bytes(&self, bytes: Vec<u8>) {
@@ -381,6 +378,28 @@ impl TerminalTab {
 
 pub fn to_hsla(c: RgbaColor) -> Hsla {
     gpui::rgba(c.to_u32()).into()
+}
+
+/// Returns true when a shell output line indicates the preceding command failed
+/// (so we never record or autosuggest broken commands like `cd /etc/hosts`).
+pub fn is_shell_error_line(line: &str) -> bool {
+    let l = line.trim().to_ascii_lowercase();
+    if l.is_empty() {
+        return false;
+    }
+    l.contains("not a directory")
+        || l.contains("no such file or directory")
+        || l.contains("is a directory")
+        || l.contains("command not found")
+        || l.contains("permission denied")
+        || l.contains("cannot access")
+        || l.contains("invalid option")
+        || l.contains("unrecognized option")
+        || l.contains("syntax error")
+        || l.starts_with("-bash:")
+        || l.starts_with("bash:")
+        || l.starts_with("zsh:")
+        || l.starts_with("sh:")
 }
 
 /// Extract the typed command prefix from a shell prompt line at `cursor_col`.
@@ -1776,6 +1795,9 @@ mod tests {
         assert_eq!(extract_prompt_input(pwd, pwd.chars().count()), None);
         let empty = "znroot@company-desktop:~$ ";
         assert_eq!(extract_prompt_input(empty, empty.chars().count()), None);
+        assert!(is_shell_error_line("-bash: cd: /etc/hosts: Not a directory"));
+        assert!(is_shell_error_line("zsh: command not found: foo"));
+        assert!(!is_shell_error_line("apollo  Developer  lab-deploy"));
     }
 
     #[test]

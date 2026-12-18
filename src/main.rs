@@ -18,12 +18,12 @@ use backend::{
 };
 use config::{
     clear_known_hosts, default_context_menu_items, delete_profile_secret, format_host,
-    format_port_forward_specs, import_ssh_config, load_command_history, load_known_hosts,
+    format_port_forward_specs, import_ssh_config, load_command_history_map, load_known_hosts,
     load_preferences, load_profiles, load_snippets, load_transfer_history,
-    parse_port_forward_specs, save_command_history, save_preferences, save_profiles, save_snippets,
-    save_transfer_history, session_logs_dir, AuthMethod, ContextMenuAction, ContextMenuItemPref,
-    DrawerPosition, HighlightRule, Preferences, RightClickMode, SessionKind, SessionProfile,
-    UserSnippet,
+    parse_port_forward_specs, save_command_history_map, save_preferences, save_profiles,
+    save_snippets, save_transfer_history, session_logs_dir, AuthMethod, ContextMenuAction,
+    ContextMenuItemPref, DrawerPosition, HighlightRule, Preferences, RightClickMode, SessionKind,
+    SessionProfile, UserSnippet,
 };
 use gpui::{
     div, point, prelude::*, px, rgba, size, svg, AnimationExt, App, Bounds, ClipboardItem, Context,
@@ -1648,7 +1648,7 @@ pub(crate) struct WeShellApp {
     strict_host_key: bool,
     copy_on_select: bool,
     autosuggest_enabled: bool,
-    command_history: Vec<String>,
+    command_history: BTreeMap<String, Vec<String>>,
     suggest_selected: usize,
     suggest_dismissed_input: Option<String>,
     suggest_last_input: String,
@@ -2066,12 +2066,6 @@ struct TermSuggestion {
 const BUILTIN_OPS_COMMANDS: &[&str] = &[
     "ls -lah",
     "ls -lt",
-    "cd ~",
-    "cd ..",
-    "cd /opt/",
-    "cd /etc/nginx/",
-    "cd /var/log/",
-    "cd /tmp",
     "pwd",
     "clear",
     "top",
@@ -2096,7 +2090,6 @@ const BUILTIN_OPS_COMMANDS: &[&str] = &[
     "head -n 50 ",
     "grep -rn ",
     "find . -name ",
-    "cat /etc/os-release",
     "chmod +x ",
     "chown -R ",
     "tar -zxvf ",
@@ -2109,13 +2102,11 @@ const BUILTIN_OPS_COMMANDS: &[&str] = &[
     "systemctl reload ",
     "systemctl start ",
     "systemctl stop ",
-    "systemctl list-units --type=service --state=running",
     "journalctl -u ",
     "journalctl -n 100 --no-pager",
     "journalctl -f -n 100",
     "nginx -t && systemctl reload nginx",
     "docker ps -a",
-    "docker ps --format 'table {{.Names}}\\t{{.Status}}\\t{{.Ports}}'",
     "docker images",
     "docker logs -f --tail 100 ",
     "docker exec -it ",
@@ -2137,8 +2128,6 @@ const BUILTIN_OPS_COMMANDS: &[&str] = &[
     "git branch -a",
     "git checkout -b ",
     "ssh-keygen -t ed25519",
-    "vim ",
-    "nano ",
 ];
 
 impl WeShellApp {
@@ -2193,7 +2182,7 @@ impl WeShellApp {
             strict_host_key: prefs.strict_host_key,
             copy_on_select: prefs.copy_on_select,
             autosuggest_enabled: prefs.autosuggest_enabled,
-            command_history: load_command_history(),
+            command_history: load_command_history_map(),
             suggest_selected: 0,
             suggest_dismissed_input: None,
             suggest_last_input: String::new(),
@@ -14862,9 +14851,20 @@ fn file_cells(
         }
     }
 
-    /// Record a submitted shell command into persisted most-recent-first history
-    /// (skips tiny 1-char inputs and commands containing sensitive secrets).
-    fn record_command_history(&mut self, raw: &str) {
+    fn host_history_key(pane: &TerminalTab) -> String {
+        if pane.profile.kind == SessionKind::LocalShell {
+            "local".to_string()
+        } else {
+            format!(
+                "{}@{}:{}",
+                pane.profile.username, pane.profile.host, pane.profile.port
+            )
+        }
+    }
+
+    /// Record a submitted shell command into THIS host's persisted most-recent-first
+    /// history (skips 1-char inputs and sensitive secrets).
+    fn record_command_history(&mut self, host_key: &str, raw: &str) {
         let cmd = raw.trim();
         if cmd.len() < 2 {
             return;
@@ -14879,10 +14879,14 @@ fn file_cells(
         {
             return;
         }
-        self.command_history.retain(|c| c != cmd);
-        self.command_history.insert(0, cmd.to_string());
-        self.command_history.truncate(500);
-        let _ = save_command_history(&self.command_history);
+        let list = self
+            .command_history
+            .entry(host_key.to_string())
+            .or_default();
+        list.retain(|c| c != cmd);
+        list.insert(0, cmd.to_string());
+        list.truncate(500);
+        let _ = save_command_history_map(&self.command_history);
     }
 
     /// Return the single best inline ghost-text suffix for the active pane,
@@ -14904,13 +14908,12 @@ fn file_cells(
         Some(suggestions[idx].suffix.clone())
     }
 
-    /// Rank up to 5 inline ghost autosuggestions for the command prefix being typed:
-    /// 1. Current pane's recent session commands (highest context relevance)
-    /// 2. Live terminal output tokens (files/dirs just printed by `ls`, etc.)
-    /// 3. Persisted history (WeShell + imported `~/.zsh_history` & `~/.bash_history`)
-    /// 4. Saved Snippets
-    /// 5. Local / Remote SFTP directory entries
-    /// 6. Curated built-in ops commands
+    /// Rank up to 5 high-confidence inline ghost autosuggestions for THIS host:
+    /// 1. Current pane's recent non-failed commands
+    /// 2. THIS host's persisted history (`"local"` includes `~/.zsh_history`; SSH is isolated per host!)
+    /// 3. Saved Snippets
+    /// 4. Real directory entries matching command semantics (`cd` -> dirs ONLY; `cat`/`vim` -> files ONLY)
+    /// 5. Safe universal ops commands (never guessed paths!)
     fn compute_terminal_suggestions(
         &self,
         pane: &TerminalTab,
@@ -14936,37 +14939,24 @@ fn file_cells(
             out.len() >= 5
         };
 
-        let (recent_cmds, recent_tokens) = pane.recent_context_hints();
-
-        // 1. Commands recently run in THIS exact terminal pane
-        for cmd in &recent_cmds {
+        // 1. Verified non-failed commands recently run in THIS exact terminal pane
+        for cmd in &pane.recent_successful_commands() {
             if push_cand(cmd.clone(), "会话", None) {
                 return out;
             }
         }
 
-        // 2. Context-aware argument completion from recent terminal output (e.g. `ls` -> `cd ap`)
-        if let Some((head, arg)) = input.rsplit_once(' ') {
-            if !arg.is_empty() && !arg.starts_with('-') {
-                for tok in &recent_tokens {
-                    if tok.starts_with(arg) && tok.len() > arg.len() {
-                        let full = format!("{head} {tok}");
-                        if push_cand(full, "上下文", None) {
-                            return out;
-                        }
-                    }
+        // 2. THIS host's persisted history (local zsh history NEVER leaks to remote SSH servers)
+        let host_key = Self::host_history_key(pane);
+        if let Some(host_hist) = self.command_history.get(&host_key) {
+            for cmd in host_hist {
+                if push_cand(cmd.clone(), "历史", None) {
+                    return out;
                 }
             }
         }
 
-        // 3. Persisted command history (WeShell + imported zsh/bash history)
-        for cmd in &self.command_history {
-            if push_cand(cmd.clone(), "历史", None) {
-                return out;
-            }
-        }
-
-        // 4. Saved command snippets
+        // 3. Saved command snippets
         for snip in &self.snippets {
             let cmd = snip.command.trim().to_string();
             if push_cand(cmd, "片段", Some(snip.title.clone())) {
@@ -14974,9 +14964,15 @@ fn file_cells(
             }
         }
 
-        // 5. Local / Remote SFTP directory entries
+        // 4. Real local / SFTP directory entries with strict dir-vs-file semantics
         if let Some((head, arg)) = input.rsplit_once(' ') {
             if !arg.is_empty() && !arg.starts_with('-') {
+                let first_word = head.split_whitespace().next().unwrap_or("");
+                let dirs_only = matches!(first_word, "cd" | "pushd" | "rmdir");
+                let files_only = matches!(
+                    first_word,
+                    "cat" | "vim" | "vi" | "nano" | "tail" | "head" | "less" | "more"
+                );
                 if pane.profile.kind == SessionKind::LocalShell {
                     let (dir_prefix, file_prefix) = match arg.rsplit_once('/') {
                         Some((d, f)) => (format!("{d}/"), f),
@@ -15001,6 +14997,12 @@ fn file_cells(
                                 }
                                 if name.starts_with(file_prefix) && name.len() > file_prefix.len() {
                                     let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                                    if dirs_only && !is_dir {
+                                        return None;
+                                    }
+                                    if files_only && is_dir {
+                                        return None;
+                                    }
                                     Some((name, is_dir))
                                 } else {
                                     None
@@ -15023,6 +15025,12 @@ fn file_cells(
                         .map(|st| st.entries.as_slice())
                         .unwrap_or(self.sftp.entries.as_slice());
                     for e in entries {
+                        if dirs_only && !e.is_dir {
+                            continue;
+                        }
+                        if files_only && e.is_dir {
+                            continue;
+                        }
                         if e.name.starts_with(arg) && e.name.len() > arg.len() {
                             let slash = if e.is_dir { "/" } else { "" };
                             let full = format!("{head} {}{slash}", e.name);
@@ -15035,7 +15043,7 @@ fn file_cells(
             }
         }
 
-        // 6. Built-in high-frequency ops & Linux commands
+        // 5. Safe universal ops commands (no guessed paths!)
         for &cmd in BUILTIN_OPS_COMMANDS {
             if push_cand(cmd.to_string(), "常用", None) {
                 return out;
@@ -17643,7 +17651,14 @@ impl Render for WeShellApp {
                         let key = ev.keystroke.key.as_str();
                         let mods = ev.keystroke.modifiers;
                         if key == "enter" && !mods.control && !mods.alt && !mods.platform {
-                            this.record_command_history(&ctx.input);
+                            if let Some(host_key) = this
+                                .tabs
+                                .get(this.active_tab)
+                                .and_then(|g| g.active_pane())
+                                .map(Self::host_history_key)
+                            {
+                                this.record_command_history(&host_key, &ctx.input);
+                            }
                             this.suggest_dismissed_input = None;
                             this.suggest_selected = 0;
                         } else if this.suggest_dismissed_input.as_deref()
