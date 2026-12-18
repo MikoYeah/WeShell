@@ -1,7 +1,7 @@
 cask "weshell" do
   arch arm: "arm64", intel: "x64"
 
-  version "0.1.3"
+  version "0.1.4"
   sha256 arm:   "REPLACE_WITH_ARM64_DMG_SHA256",
          intel: "REPLACE_WITH_X64_DMG_SHA256"
 
