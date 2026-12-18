@@ -14703,7 +14703,6 @@ fn file_cells(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .hover(|s| s.bg(p.accent_soft))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -14753,7 +14752,6 @@ fn file_cells(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .hover(|s| s.bg(p.accent_soft))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
