@@ -68,6 +68,18 @@ pub struct TerminalTab {
     log_file: Option<std::fs::File>,
 }
 
+/// Snapshot of the command currently being typed at a live shell prompt,
+/// together with cursor grid geometry for anchoring the autosuggestion popup.
+#[derive(Clone, Debug)]
+pub struct PromptInputContext {
+    pub input: String,
+    pub cursor_row: usize,
+    pub cursor_col: usize,
+    pub rows: usize,
+    pub cell_w: f32,
+    pub cell_h: f32,
+}
+
 impl TerminalTab {
     pub fn spawn(
         id: String,
@@ -271,6 +283,45 @@ impl TerminalTab {
         parse_prompt_cwd(&text)
     }
 
+    /// Extract the command currently being typed at the live shell prompt
+    /// (returns `None` in `alt_screen` apps like vim/top/less, when scrolled up,
+    /// when cursor isn't at end-of-line, or on password prompts).
+    pub fn current_prompt_input(&self) -> Option<PromptInputContext> {
+        let eng = self.engine.lock().ok()?;
+        let snap = eng.snapshot(ThemeId::MacOsLight);
+        if snap.alt_screen || snap.display_offset > 0 || !snap.cursor_visible {
+            return None;
+        }
+        let row = snap.lines.get(snap.cursor_row)?;
+        // Build cell-aligned text on the cursor row so `cursor_col` slices cleanly.
+        let mut line = String::new();
+        let mut col = 0usize;
+        for run in &row.runs {
+            while col < run.start_col {
+                line.push(' ');
+                col += 1;
+            }
+            line.push_str(&run.text);
+            col += run.cell_count;
+        }
+        let input = extract_prompt_input(&line, snap.cursor_col)?;
+        let (cell_w, cell_h) = self
+            .last_bounds
+            .lock()
+            .ok()
+            .and_then(|b| *b)
+            .map(|(_, cw, ch)| (f32::from(cw), f32::from(ch)))
+            .unwrap_or((8.1, 18.0));
+        Some(PromptInputContext {
+            input,
+            cursor_row: snap.cursor_row,
+            cursor_col: snap.cursor_col,
+            rows: snap.rows,
+            cell_w,
+            cell_h,
+        })
+    }
+
     pub fn write_bytes(&self, bytes: Vec<u8>) {
         if !self.closed {
             self.backend.write_bytes(bytes);
@@ -280,6 +331,65 @@ impl TerminalTab {
 
 pub fn to_hsla(c: RgbaColor) -> Hsla {
     gpui::rgba(c.to_u32()).into()
+}
+
+/// Extract the typed command prefix from a shell prompt line at `cursor_col`.
+/// Supports standard bash (`user@host:/dir$ cmd`), root (`[root@host ~]# cmd`),
+/// macOS zsh (`[user@Mac ~]$ cmd` / `user@host ~ % cmd`), and Starship/OMZ (`❯ cmd`, `➜ cmd`).
+/// Rejects password prompts and lines where the cursor is mid-command.
+pub fn extract_prompt_input(line: &str, cursor_col: usize) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("password:")
+        || lower.contains("passphrase")
+        || lower.contains("verification code")
+        || lower.contains("otp:")
+    {
+        return None;
+    }
+
+    // Only suggest when cursor is at (or past) the end of non-whitespace text on the row.
+    let trimmed_end = line.trim_end();
+    if trimmed_end.chars().count() > cursor_col + 1 {
+        return None;
+    }
+    let before_cursor: String = line.chars().take(cursor_col).collect();
+
+    // Find the prompt terminator (`$ `, `# `, `% `, `❯ `, `➜ `).
+    // For bash/zsh `[user@host dir]$ cmd` or `user@host:dir$ cmd`, the first `$ ` / `# ` / `% `
+    // whose prefix looks like a prompt (not a command) marks the prompt boundary.
+    let markers = ["$ ", "# ", "% ", "❯ ", "➜ "];
+    let mut best_end: Option<usize> = None;
+    for marker in markers {
+        if let Some(pos) = before_cursor.find(marker) {
+            let prefix = &before_cursor[..pos];
+            let looks_like_prompt = match marker {
+                "❯ " | "➜ " => true,
+                _ => {
+                    // Prompt prefixes typically contain `@`, `~`, `/`, `]`, or `:`
+                    // and don't start with a command like `echo ` or `export `.
+                    !prefix.is_empty()
+                        && (prefix.contains('@')
+                            || prefix.contains('~')
+                            || prefix.contains('/')
+                            || prefix.ends_with(']'))
+                }
+            };
+            if looks_like_prompt {
+                let end = pos + marker.len();
+                best_end = Some(match best_end {
+                    Some(prev) => prev.min(end),
+                    None => end,
+                });
+            }
+        }
+    }
+
+    let start = best_end?;
+    let typed = before_cursor.get(start..)?.trim_start();
+    if typed.is_empty() {
+        return None;
+    }
+    Some(typed.to_string())
 }
 
 /// Extract the working directory from a bash-style prompt line:
@@ -1532,6 +1642,34 @@ mod tests {
         assert_eq!(parse_prompt_cwd("total 123"), None);
         assert_eq!(parse_prompt_cwd("user@myhost ~ %"), None);
         assert_eq!(parse_prompt_cwd(""), None);
+    }
+
+    #[test]
+    fn extract_prompt_input_handles_bash_zsh_and_rejects_passwords() {
+        let line1 = "znroot@company-desktop:/home$ cd /opt/blu";
+        assert_eq!(
+            extract_prompt_input(line1, line1.chars().count()),
+            Some("cd /opt/blu".into())
+        );
+        let line2 = "[root@no1 ~]# docker ps";
+        assert_eq!(
+            extract_prompt_input(line2, line2.chars().count()),
+            Some("docker ps".into())
+        );
+        let line3 = "[zhinian@MacBookPro ~]$ git st";
+        assert_eq!(
+            extract_prompt_input(line3, line3.chars().count()),
+            Some("git st".into())
+        );
+        let line4 = "❯ kubectl get";
+        assert_eq!(
+            extract_prompt_input(line4, line4.chars().count()),
+            Some("kubectl get".into())
+        );
+        let pwd = "znroot@10.144.144.6's password: mysecret";
+        assert_eq!(extract_prompt_input(pwd, pwd.chars().count()), None);
+        let empty = "znroot@company-desktop:~$ ";
+        assert_eq!(extract_prompt_input(empty, empty.chars().count()), None);
     }
 
     #[test]

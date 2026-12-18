@@ -18,11 +18,12 @@ use backend::{
 };
 use config::{
     clear_known_hosts, default_context_menu_items, delete_profile_secret, format_host,
-    format_port_forward_specs, import_ssh_config, load_known_hosts, load_preferences,
-    load_profiles, load_snippets, load_transfer_history, parse_port_forward_specs,
-    save_preferences, save_profiles, save_snippets, save_transfer_history, session_logs_dir,
-    AuthMethod, ContextMenuAction, ContextMenuItemPref, DrawerPosition, HighlightRule,
-    Preferences, RightClickMode, SessionKind, SessionProfile, UserSnippet,
+    format_port_forward_specs, import_ssh_config, load_command_history, load_known_hosts,
+    load_preferences, load_profiles, load_snippets, load_transfer_history,
+    parse_port_forward_specs, save_command_history, save_preferences, save_profiles, save_snippets,
+    save_transfer_history, session_logs_dir, AuthMethod, ContextMenuAction, ContextMenuItemPref,
+    DrawerPosition, HighlightRule, Preferences, RightClickMode, SessionKind, SessionProfile,
+    UserSnippet,
 };
 use gpui::{
     div, point, prelude::*, px, rgba, size, svg, AnimationExt, App, Bounds, ClipboardItem, Context,
@@ -1646,6 +1647,11 @@ pub(crate) struct WeShellApp {
     session_logging: bool,
     strict_host_key: bool,
     copy_on_select: bool,
+    autosuggest_enabled: bool,
+    command_history: Vec<String>,
+    suggest_selected: usize,
+    suggest_dismissed_input: Option<String>,
+    suggest_last_input: String,
     right_click_mode: RightClickMode,
     context_menu_items: Vec<ContextMenuItemPref>,
     compose_open: bool,
@@ -2049,6 +2055,92 @@ fn transfer_status_line(t: &TransferItem) -> String {
     }
 }
 
+#[derive(Clone, Debug)]
+struct TermSuggestion {
+    full_text: String,
+    suffix: String,
+    source: &'static str,
+    detail: Option<String>,
+}
+
+const BUILTIN_OPS_COMMANDS: &[&str] = &[
+    "ls -lah",
+    "ls -lt",
+    "cd ~",
+    "cd ..",
+    "cd /opt/",
+    "cd /etc/nginx/",
+    "cd /var/log/",
+    "cd /tmp",
+    "pwd",
+    "clear",
+    "top",
+    "htop",
+    "df -h",
+    "du -sh *",
+    "free -h",
+    "uptime",
+    "uname -a",
+    "whoami",
+    "ps aux | grep ",
+    "ss -tulnp",
+    "netstat -tulnp",
+    "lsof -i :",
+    "ip addr",
+    "ping -c 4 ",
+    "curl -I ",
+    "curl -sS ",
+    "nc -zv ",
+    "tail -f ",
+    "tail -n 100 ",
+    "head -n 50 ",
+    "grep -rn ",
+    "find . -name ",
+    "cat /etc/os-release",
+    "chmod +x ",
+    "chown -R ",
+    "tar -zxvf ",
+    "tar -zcvf ",
+    "rsync -avz --progress ",
+    "scp -r ",
+    "kill -9 ",
+    "systemctl status ",
+    "systemctl restart ",
+    "systemctl reload ",
+    "systemctl start ",
+    "systemctl stop ",
+    "systemctl list-units --type=service --state=running",
+    "journalctl -u ",
+    "journalctl -n 100 --no-pager",
+    "journalctl -f -n 100",
+    "nginx -t && systemctl reload nginx",
+    "docker ps -a",
+    "docker ps --format 'table {{.Names}}\\t{{.Status}}\\t{{.Ports}}'",
+    "docker images",
+    "docker logs -f --tail 100 ",
+    "docker exec -it ",
+    "docker compose up -d",
+    "docker compose down",
+    "docker compose logs -f",
+    "docker compose ps",
+    "docker stats",
+    "kubectl get pods -A",
+    "kubectl get nodes -o wide",
+    "kubectl logs -f ",
+    "kubectl describe pod ",
+    "kubectl exec -it ",
+    "git status",
+    "git pull",
+    "git push",
+    "git log --oneline -n 20",
+    "git diff",
+    "git branch -a",
+    "git checkout -b ",
+    "ssh-keygen -t ed25519",
+    "vim ",
+    "nano ",
+];
+
 impl WeShellApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let profiles = load_profiles();
@@ -2100,6 +2192,11 @@ impl WeShellApp {
             session_logging: prefs.session_logging,
             strict_host_key: prefs.strict_host_key,
             copy_on_select: prefs.copy_on_select,
+            autosuggest_enabled: prefs.autosuggest_enabled,
+            command_history: load_command_history(),
+            suggest_selected: 0,
+            suggest_dismissed_input: None,
+            suggest_last_input: String::new(),
             right_click_mode: prefs.right_click_mode,
             context_menu_items: if prefs.context_menu_items.is_empty() {
                 default_context_menu_items()
@@ -2882,6 +2979,7 @@ impl WeShellApp {
             copy_on_select: self.copy_on_select,
             right_click_mode: self.right_click_mode,
             context_menu_items: self.context_menu_items.clone(),
+            autosuggest_enabled: self.autosuggest_enabled,
         });
     }
 
@@ -2935,6 +3033,7 @@ impl WeShellApp {
         self.session_logging = d.session_logging;
         self.strict_host_key = d.strict_host_key;
         self.copy_on_select = d.copy_on_select;
+        self.autosuggest_enabled = d.autosuggest_enabled;
         self.right_click_mode = d.right_click_mode;
         self.context_menu_items = d.context_menu_items;
         self.save_prefs();
@@ -12528,6 +12627,17 @@ fn file_cells(
                             ))
                             .child(divider())
                             .child(row(
+                                "终端输入联想补全",
+                                "输入命令时实时联想历史命令、命令片段、目录路径与常用运维指令（按 → 补全）。",
+                                make_switch(
+                                    "pref-autosuggest",
+                                    self.autosuggest_enabled,
+                                    |this| this.autosuggest_enabled = !this.autosuggest_enabled,
+                                )
+                                .into_any_element(),
+                            ))
+                            .child(divider())
+                            .child(row(
                                 "终端右键行为",
                                 "弹出菜单，或使用 Xshell/PuTTY 经典模式（有选区复制、无选区粘贴）。",
                                 seg_control(
@@ -14045,6 +14155,26 @@ fn file_cells(
                                 .relative()
                                 .overflow_hidden()
                                 .child(canvas)
+                                .when(
+                                    is_active_pane
+                                        && self.autosuggest_enabled
+                                        && !self.term_search_open
+                                        && !self.any_overlay_open()
+                                        && self.active_input.is_none(),
+                                    |el| {
+                                        if let Some(popup) = self.render_autosuggest_popup(
+                                            pane,
+                                            extent_w,
+                                            extent_h,
+                                            p,
+                                            cx,
+                                        ) {
+                                            el.child(popup)
+                                        } else {
+                                            el
+                                        }
+                                    },
+                                )
                                 .when(is_active_pane && self.term_search_open, |el| {
                                     el.child(self.render_term_search_bar(p, cx))
                                 })
@@ -14709,6 +14839,312 @@ fn file_cells(
                 }
             }
         }
+    }
+
+    /// Record a submitted shell command into persisted most-recent-first history
+    /// (skips tiny 1-char inputs and commands containing sensitive secrets).
+    fn record_command_history(&mut self, raw: &str) {
+        let cmd = raw.trim();
+        if cmd.len() < 2 {
+            return;
+        }
+        let lower = cmd.to_ascii_lowercase();
+        if lower.contains("password")
+            || lower.contains("passwd")
+            || lower.contains("token")
+            || lower.contains("secret")
+            || lower.contains("api_key")
+            || lower.contains("ghp_")
+        {
+            return;
+        }
+        self.command_history.retain(|c| c != cmd);
+        self.command_history.insert(0, cmd.to_string());
+        self.command_history.truncate(500);
+        let _ = save_command_history(&self.command_history);
+    }
+
+    /// Rank up to 5 autosuggestions for the command prefix currently being typed
+    /// at the active shell prompt: History > Snippets > Local/Remote Paths > Ops Dict.
+    fn compute_terminal_suggestions(
+        &self,
+        pane: &TerminalTab,
+        input: &str,
+    ) -> Vec<TermSuggestion> {
+        let mut out: Vec<TermSuggestion> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut push_cand = |full: String, source: &'static str, detail: Option<String>| -> bool {
+            if out.len() >= 5 || full.len() <= input.len() {
+                return out.len() >= 5;
+            }
+            if let Some(suf) = full.strip_prefix(input) {
+                if !suf.is_empty() && seen.insert(full.clone()) {
+                    let suffix = suf.to_string();
+                    out.push(TermSuggestion {
+                        full_text: full,
+                        suffix,
+                        source,
+                        detail,
+                    });
+                }
+            }
+            out.len() >= 5
+        };
+
+        // 1. Persisted command history (most recent first)
+        for cmd in &self.command_history {
+            if push_cand(cmd.clone(), "历史", None) {
+                return out;
+            }
+        }
+
+        // 2. Saved command snippets
+        for snip in &self.snippets {
+            let cmd = snip.command.trim().to_string();
+            if push_cand(cmd, "片段", Some(snip.title.clone())) {
+                return out;
+            }
+        }
+
+        // 3. Path / filename completion when typing an argument (e.g. `cd /opt/b`, `cat 226`)
+        if let Some((head, arg)) = input.rsplit_once(' ') {
+            if !arg.is_empty() && !arg.starts_with('-') {
+                if pane.profile.kind == SessionKind::LocalShell {
+                    let (dir_prefix, file_prefix) = match arg.rsplit_once('/') {
+                        Some((d, f)) => (format!("{d}/"), f),
+                        None => (String::new(), arg),
+                    };
+                    let search_dir = if dir_prefix.is_empty() {
+                        pane.prompt_cwd()
+                            .map(|c| expand_tilde_path(&c))
+                            .filter(|p| p.is_dir())
+                            .or_else(dirs::home_dir)
+                            .unwrap_or_else(|| PathBuf::from("."))
+                    } else {
+                        expand_tilde_path(&dir_prefix)
+                    };
+                    if let Ok(rd) = std::fs::read_dir(&search_dir) {
+                        let mut matches: Vec<(String, bool)> = rd
+                            .flatten()
+                            .filter_map(|e| {
+                                let name = e.file_name().to_string_lossy().into_owned();
+                                if !file_prefix.starts_with('.') && name.starts_with('.') {
+                                    return None;
+                                }
+                                if name.starts_with(file_prefix) && name.len() > file_prefix.len() {
+                                    let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                                    Some((name, is_dir))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        matches.sort_by(|a, b| a.0.cmp(&b.0));
+                        for (name, is_dir) in matches {
+                            let slash = if is_dir { "/" } else { "" };
+                            let full = format!("{head} {dir_prefix}{name}{slash}");
+                            if push_cand(full, "目录", None) {
+                                return out;
+                            }
+                        }
+                    }
+                } else if !arg.contains('/') {
+                    // SSH: suggest matching filenames from known SFTP / Finder listing
+                    let entries: &[RemoteEntry] = self
+                        .pane_finders
+                        .get(&pane.id)
+                        .map(|st| st.entries.as_slice())
+                        .unwrap_or(self.sftp.entries.as_slice());
+                    for e in entries {
+                        if e.name.starts_with(arg) && e.name.len() > arg.len() {
+                            let slash = if e.is_dir { "/" } else { "" };
+                            let full = format!("{head} {}{slash}", e.name);
+                            if push_cand(full, "目录", None) {
+                                return out;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Built-in high-frequency ops & Linux commands
+        for &cmd in BUILTIN_OPS_COMMANDS {
+            if push_cand(cmd.to_string(), "常用", None) {
+                return out;
+            }
+        }
+
+        out
+    }
+
+    /// Floating cursor-anchored command autosuggestion popup (Warp / WindTerm style).
+    fn render_autosuggest_popup(
+        &self,
+        pane: &TerminalTab,
+        pane_w: f32,
+        pane_h: f32,
+        p: AppTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let ctx = pane.current_prompt_input()?;
+        if self.suggest_dismissed_input.as_deref() == Some(ctx.input.as_str()) {
+            return None;
+        }
+        let suggestions = self.compute_terminal_suggestions(pane, &ctx.input);
+        if suggestions.is_empty() {
+            return None;
+        }
+
+        let sel_idx = if self.suggest_last_input == ctx.input {
+            self.suggest_selected.min(suggestions.len() - 1)
+        } else {
+            0
+        };
+        let popup_w = 340.0_f32.min((pane_w - 20.0).max(200.0));
+        let est_h = (suggestions.len() as f32) * 28.0 + 28.0;
+        let cursor_y = (ctx.cursor_row as f32) * ctx.cell_h + 10.0;
+        let below_y = cursor_y + ctx.cell_h + 6.0;
+        let top_y = if below_y + est_h + 12.0 > pane_h {
+            (cursor_y - est_h - 6.0).max(8.0)
+        } else {
+            below_y
+        };
+        let prompt_x = ((ctx.cursor_col.saturating_sub(ctx.input.chars().count())) as f32)
+            * ctx.cell_w
+            + 10.0;
+        let left_x = prompt_x.clamp(10.0, (pane_w - popup_w - 10.0).max(10.0));
+
+        let mut list = div().flex().flex_col().gap(px(1.0));
+        for (idx, item) in suggestions.into_iter().enumerate() {
+            let is_sel = idx == sel_idx;
+            let matched = ctx.input.clone();
+            let suffix = item.suffix.clone();
+            let suffix_click = item.suffix.clone();
+            let source = item.source;
+            let detail = item.detail;
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("autosuggest-row-{idx}")))
+                    .h(px(27.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .bg(if is_sel {
+                        p.accent_soft
+                    } else {
+                        c(0x00000000)
+                    })
+                    .hover(|s| s.bg(p.bg_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(group) = this.tabs.get_mut(this.active_tab) {
+                                if let Some(pane) = group.active_pane_mut() {
+                                    pane.write_bytes(suffix_click.as_bytes().to_vec());
+                                }
+                            }
+                            this.suggest_selected = 0;
+                            this.suggest_dismissed_input = None;
+                            this.focus_handle.focus(window, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .flex()
+                            .items_center()
+                            .font_family("Menlo")
+                            .text_size(px(12.0))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if is_sel { p.accent } else { p.text_primary })
+                                    .child(matched),
+                            )
+                            .child(
+                                div()
+                                    .text_color(p.text_secondary)
+                                    .child(suffix),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .when_some(detail, |el, d| {
+                                el.child(
+                                    div()
+                                        .max_w(px(88.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .truncate()
+                                        .text_size(px(10.0))
+                                        .text_color(p.text_muted)
+                                        .child(d),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(p.bg_elevated)
+                                    .text_size(px(9.5))
+                                    .text_color(p.text_muted)
+                                    .child(source),
+                            ),
+                    ),
+            );
+        }
+
+        let footer = div()
+            .mt(px(3.0))
+            .pt(px(4.0))
+            .px(px(6.0))
+            .border_t_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(px(10.0))
+            .text_color(p.text_muted)
+            .child("→ 补全 · ⌥↑↓ 切换 · Esc 隐藏")
+            .child("点击直接填充");
+
+        Some(
+            div()
+                .id("term-autosuggest-popup")
+                .absolute()
+                .top(px(top_y))
+                .left(px(left_x))
+                .w(px(popup_w))
+                .p(px(5.0))
+                .rounded(px(8.0))
+                .bg(p.bg_surface)
+                .border_1()
+                .border_color(p.border_strong)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(list)
+                .child(footer)
+                .into_any_element(),
+        )
     }
 
     /// Floating editor-grade `⌘F` search bar anchored top-right of the active
@@ -17262,6 +17698,84 @@ impl Render for WeShellApp {
                     cx.stop_propagation();
                     cx.notify();
                     return;
+                }
+
+                // Terminal autosuggestions: capture submitted command history on Enter,
+                // accept top/selected suggestion on `→`, cycle on `⌥↑`/`⌥↓` or `Ctrl+P`/`Ctrl+N`,
+                // and dismiss on `Esc` — while keeping `Tab` 100% native for remote bash/zsh completion!
+                if this.autosuggest_enabled && !this.term_search_open {
+                    let prompt_ctx = this
+                        .tabs
+                        .get(this.active_tab)
+                        .and_then(|g| g.active_pane())
+                        .and_then(|p| p.current_prompt_input());
+                    if let Some(ctx) = prompt_ctx {
+                        if this.suggest_last_input != ctx.input {
+                            this.suggest_last_input = ctx.input.clone();
+                            this.suggest_selected = 0;
+                        }
+                        let key = ev.keystroke.key.as_str();
+                        let mods = ev.keystroke.modifiers;
+                        if key == "enter" && !mods.control && !mods.alt && !mods.platform {
+                            this.record_command_history(&ctx.input);
+                            this.suggest_dismissed_input = None;
+                            this.suggest_selected = 0;
+                        } else if this.suggest_dismissed_input.as_deref()
+                            != Some(ctx.input.as_str())
+                        {
+                            let suggestions = this
+                                .tabs
+                                .get(this.active_tab)
+                                .and_then(|g| g.active_pane())
+                                .map(|p| this.compute_terminal_suggestions(p, &ctx.input))
+                                .unwrap_or_default();
+                            if !suggestions.is_empty() {
+                                let idx = this.suggest_selected.min(suggestions.len() - 1);
+                                if key == "right"
+                                    && !mods.control
+                                    && !mods.alt
+                                    && !mods.platform
+                                    && !mods.shift
+                                {
+                                    let suffix = suggestions[idx].suffix.clone();
+                                    if let Some(pane) = this
+                                        .tabs
+                                        .get_mut(this.active_tab)
+                                        .and_then(|g| g.active_pane_mut())
+                                    {
+                                        pane.write_bytes(suffix.into_bytes());
+                                    }
+                                    this.suggest_selected = 0;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                    return;
+                                }
+                                if (mods.alt && key == "down")
+                                    || (mods.control && !mods.platform && key == "n")
+                                {
+                                    this.suggest_selected = (idx + 1) % suggestions.len();
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                    return;
+                                }
+                                if (mods.alt && key == "up")
+                                    || (mods.control && !mods.platform && key == "p")
+                                {
+                                    this.suggest_selected =
+                                        (idx + suggestions.len() - 1) % suggestions.len();
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                    return;
+                                }
+                                if key == "escape" {
+                                    this.suggest_dismissed_input = Some(ctx.input);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                    return;
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if let Some(group) = this.tabs.get_mut(this.active_tab) {

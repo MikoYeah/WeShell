@@ -367,6 +367,9 @@ pub struct Preferences {
     /// Ordered, toggleable terminal right-click context menu items.
     #[serde(default = "default_context_menu_items")]
     pub context_menu_items: Vec<ContextMenuItemPref>,
+    /// Show live command & path autosuggestions while typing at a shell prompt.
+    #[serde(default = "default_true")]
+    pub autosuggest_enabled: bool,
 }
 
 fn default_font_family() -> String {
@@ -406,6 +409,7 @@ impl Default for Preferences {
             copy_on_select: false,
             right_click_mode: RightClickMode::Menu,
             context_menu_items: default_context_menu_items(),
+            autosuggest_enabled: true,
         }
     }
 }
@@ -930,6 +934,29 @@ pub fn save_profiles(profiles: &[SessionProfile]) -> anyhow::Result<()> {
         }
     }
     let json = serde_json::to_string_pretty(&sanitized)?;
+    fs::write(path, json)?;
+    Ok(())
+}
+
+/// Persisted shell command history for terminal autosuggestions (`history.json`).
+fn command_history_path() -> PathBuf {
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join("weshell").join("history.json")
+}
+
+pub fn load_command_history() -> Vec<String> {
+    let Ok(data) = fs::read_to_string(command_history_path()) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&data).unwrap_or_default()
+}
+
+pub fn save_command_history(history: &[String]) -> anyhow::Result<()> {
+    let path = command_history_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(history)?;
     fs::write(path, json)?;
     Ok(())
 }
