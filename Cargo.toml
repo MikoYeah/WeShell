@@ -26,6 +26,9 @@ aes-gcm = "0.11"
 base64 = "0.22"
 regex = "1"
 
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 [profile.release]
 strip = true
 lto = true

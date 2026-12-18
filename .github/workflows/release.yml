@@ -58,7 +58,7 @@ jobs:
           - runner: windows-latest
             target: x86_64-pc-windows-msvc
             asset: weshell-windows-x64.zip
-            pkg: WeShell-windows-x64.exe
+            pkg: WeShell-windows-x64-setup.exe
             binary: weshell.exe
           - runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
@@ -183,14 +183,29 @@ jobs:
           chmod 0644 deb-root/DEBIAN/control deb-root/usr/share/applications/weshell.desktop deb-root/usr/share/icons/hicolor/512x512/apps/weshell.png
           dpkg-deb --build deb-root "dist/${{ matrix.pkg }}"
 
-      - name: 打包（Windows .exe + .zip）
+      - name: 打包（Windows 安装包 .exe + 自更新 .zip）
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           New-Item -ItemType Directory -Force dist, staging | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" "staging/${{ matrix.binary }}"
-          Copy-Item "staging/${{ matrix.binary }}" "dist/${{ matrix.pkg }}"
-          Compress-Archive -Path "staging/${{ matrix.binary }}" -DestinationPath "dist/${{ matrix.asset }}"
+          # Raw binary zip for in-app auto-updater
+          Compress-Archive -Path "staging/${{ matrix.binary }}" -DestinationPath "dist/${{ matrix.asset }}" -Force
+          # Standard Windows Setup Installer via Inno Setup
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DMyAppVersion=$ver" "packaging/windows/weshell.iss"
+          if (-not (Test-Path "dist/${{ matrix.pkg }}")) {
+            throw "Expected installer dist/${{ matrix.pkg }} was not produced"
+          }
 
       - uses: actions/upload-artifact@v4
         with:
@@ -228,7 +243,7 @@ jobs:
           files: |
             dist/WeShell-macos-arm64.dmg
             dist/WeShell-macos-x64.dmg
-            dist/WeShell-windows-x64.exe
+            dist/WeShell-windows-x64-setup.exe
             dist/weshell-linux-amd64.deb
             dist/weshell-macos-arm64.tar.gz
             dist/weshell-macos-x64.tar.gz
