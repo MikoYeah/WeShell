@@ -47,4 +47,9 @@ cargo build --release  # 发布构建
 
 ## 许可证
 
-[MIT](LICENSE)
+WeShell 采用 [GNU General Public License v3.0](LICENSE)（GPL-3.0-only）许可证。
+
+2026-12-18 之前发布的版本曾以 MIT 许可证提供，该授权对那些版本继续有效；自本次变更起，项目以 GPL-3.0-only 分发。
+
+欢迎贡献代码，贡献将按我们的[贡献者许可协议（CLA）](CLA.md)接受，详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
