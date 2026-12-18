@@ -11,10 +11,10 @@ mod theme;
 mod update;
 
 use backend::{
-    spawn_fetch_stats, spawn_sftp_download, spawn_sftp_edit_remote, spawn_sftp_list,
-    spawn_sftp_mkdir, spawn_sftp_relay, spawn_sftp_remove, spawn_sftp_upload, RemoteEntry,
-    ServerStats, TransferControl, TransferDirection, TransferProgress, TransferRecord,
-    TransferState,
+    spawn_fetch_stats, spawn_sftp_download, spawn_sftp_download_dir, spawn_sftp_edit_remote,
+    spawn_sftp_list, spawn_sftp_mkdir, spawn_sftp_relay, spawn_sftp_relay_dir, spawn_sftp_remove,
+    spawn_sftp_upload, RemoteEntry, ServerStats, TransferControl, TransferDirection,
+    TransferProgress, TransferRecord, TransferState,
 };
 use config::{
     clear_known_hosts, default_context_menu_items, delete_profile_secret, format_host,
@@ -934,6 +934,7 @@ struct DragPane {
 
 /// A tab being dragged out of the tab bar, to split a pane: dropping
 /// it on a pane edge opens the tab's session in a new pane there.
+#[allow(dead_code)]
 #[derive(Clone)]
 struct DragTab {
     group_idx: usize,
@@ -1267,6 +1268,7 @@ fn history_row(p: AppTheme, cx: &mut Context<WeShellApp>, r: &TransferRecord) ->
 
 /// One entry in the local file browser (read straight from the Mac's
 /// filesystem via std::fs, no SSH involved).
+#[allow(dead_code)]
 #[derive(Clone)]
 struct LocalEntry {
     name: String,
@@ -2055,6 +2057,7 @@ fn transfer_status_line(t: &TransferItem) -> String {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 struct TermSuggestion {
     full_text: String,
@@ -3312,6 +3315,93 @@ impl WeShellApp {
             name,
             local_path: src_display,
             remote_path: dst_remote_path,
+            transferred: 0,
+            total: None,
+            speed_bps: 0,
+            eta_secs: None,
+            state: TransferState::Running,
+            error: None,
+            control,
+            rx,
+            started_epoch: now_epoch(),
+            elevated: false,
+            admin_denied: false,
+            profile_id,
+        });
+    }
+
+    /// Recursively download an entire remote folder into a local folder.
+    fn start_sftp_download_dir(
+        &mut self,
+        profile: SessionProfile,
+        remote_dir: String,
+        local_dir: PathBuf,
+    ) {
+        let name = remote_dir
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or(&remote_dir)
+            .to_string();
+        let local_display = local_dir.to_string_lossy().into_owned();
+        let profile_id = profile.id.clone();
+        let (control, rx) = spawn_sftp_download_dir(profile, remote_dir.clone(), local_dir);
+        self.sftp.transfer_tab = TransferDirection::Download;
+        self.sftp.collapsed.transfers = false;
+        self.sftp.transfers.push(TransferItem {
+            id: NEXT_UI_TRANSFER_ID.fetch_add(1, Ordering::SeqCst),
+            direction: TransferDirection::Download,
+            name,
+            local_path: local_display,
+            remote_path: remote_dir,
+            transferred: 0,
+            total: None,
+            speed_bps: 0,
+            eta_secs: None,
+            state: TransferState::Running,
+            error: None,
+            control,
+            rx,
+            started_epoch: now_epoch(),
+            elevated: false,
+            admin_denied: false,
+            profile_id,
+        });
+    }
+
+    /// Recursively relay an entire remote folder from Server A to Server B.
+    fn start_sftp_relay_dir(
+        &mut self,
+        src_profile: SessionProfile,
+        src_remote_dir: String,
+        dst_profile: SessionProfile,
+        dst_remote_dir: String,
+    ) {
+        let name = src_remote_dir
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or(&src_remote_dir)
+            .to_string();
+        let src_display = format!(
+            "{}@{}:{}",
+            src_profile.username, src_profile.host, src_remote_dir
+        );
+        let profile_id = dst_profile.id.clone();
+        let (control, rx) = spawn_sftp_relay_dir(
+            src_profile,
+            src_remote_dir,
+            dst_profile,
+            dst_remote_dir.clone(),
+        );
+        self.sftp.transfer_tab = TransferDirection::Upload;
+        self.sftp.collapsed.transfers = false;
+        self.sftp.transfers.push(TransferItem {
+            id: NEXT_UI_TRANSFER_ID.fetch_add(1, Ordering::SeqCst),
+            direction: TransferDirection::Upload,
+            name,
+            local_path: src_display,
+            remote_path: dst_remote_dir,
             transferred: 0,
             total: None,
             speed_bps: 0,
@@ -9243,6 +9333,7 @@ fn file_cells(
     /// single stray click.
     /// Render cumulative GitHub Releases changelog (newest-first) with clean
     /// Markdown-lite formatting (headings, bullet points, version badges, dates).
+    #[allow(dead_code)]
     fn render_release_history_list(
         &self,
         scroll_id: &'static str,
@@ -10309,9 +10400,7 @@ fn file_cells(
                         pos,
                         Instant::now(),
                     ));
-                    if drag.is_dir {
-                        this.show_toast("暂不支持整文件夹跨机传输，请拖单个文件".to_string());
-                    } else if let (Some(src_prof), Some(dst_prof), Some(dst_dir)) = (
+                    if let (Some(src_prof), Some(dst_prof), Some(dst_dir)) = (
                         this.pane_ssh_profile(tab_idx, &drag.source_pane_id),
                         this.pane_ssh_profile(tab_idx, &pid_drop_r2r),
                         this.pane_finders
@@ -10324,29 +10413,44 @@ fn file_cells(
                                 }
                             }),
                     ) {
-                        let has_conflict = this
-                            .pane_finders
-                            .get(&pid_drop_r2r)
-                            .is_some_and(|st| st.entries.iter().any(|e| e.name == drag.name));
-                        if has_conflict {
-                            this.confirm_overwrite = Some(PendingOverwrite::Relay {
-                                src_profile: src_prof,
-                                src_remote_path: drag.remote_path.clone(),
-                                dst_profile: dst_prof,
-                                dst_dir,
-                                dst_pane_id: pid_drop_r2r.clone(),
-                                name: drag.name.clone(),
-                            });
-                        } else {
+                        if drag.is_dir {
                             let dst_remote = Self::remote_join(&dst_dir, &drag.name);
                             let dst_label = dst_prof.name.clone();
-                            this.start_sftp_relay(
+                            this.start_sftp_relay_dir(
                                 src_prof,
                                 drag.remote_path.clone(),
                                 dst_prof,
                                 dst_remote,
                             );
-                            this.show_toast(format!("开始跨机传输 {} → {}", drag.name, dst_label));
+                            this.show_toast(format!(
+                                "开始跨机传输文件夹 {} → {}",
+                                drag.name, dst_label
+                            ));
+                        } else {
+                            let has_conflict = this
+                                .pane_finders
+                                .get(&pid_drop_r2r)
+                                .is_some_and(|st| st.entries.iter().any(|e| e.name == drag.name));
+                            if has_conflict {
+                                this.confirm_overwrite = Some(PendingOverwrite::Relay {
+                                    src_profile: src_prof,
+                                    src_remote_path: drag.remote_path.clone(),
+                                    dst_profile: dst_prof,
+                                    dst_dir,
+                                    dst_pane_id: pid_drop_r2r.clone(),
+                                    name: drag.name.clone(),
+                                });
+                            } else {
+                                let dst_remote = Self::remote_join(&dst_dir, &drag.name);
+                                let dst_label = dst_prof.name.clone();
+                                this.start_sftp_relay(
+                                    src_prof,
+                                    drag.remote_path.clone(),
+                                    dst_prof,
+                                    dst_remote,
+                                );
+                                this.show_toast(format!("开始跨机传输 {} → {}", drag.name, dst_label));
+                            }
                         }
                     }
                     cx.notify();
@@ -10382,9 +10486,7 @@ fn file_cells(
                         pos,
                         Instant::now(),
                     ));
-                    if drag.is_dir {
-                        this.show_toast("暂不支持整文件夹拖拽下载，请拖单个文件".to_string());
-                    } else if let Some(dest_dir) =
+                    if let Some(dest_dir) =
                         this.pane_finders.get(&pid_drop_remote).map(|s| s.path.clone())
                     {
                         let src_prof = this
@@ -10398,12 +10500,21 @@ fn file_cells(
                             });
                         if let Some(prof) = src_prof {
                             let local_target = PathBuf::from(dest_dir).join(&drag.name);
-                            this.queue_download_with_check(
-                                prof,
-                                drag.remote_path.clone(),
-                                local_target,
-                                drag.name.clone(),
-                            );
+                            if drag.is_dir {
+                                this.start_sftp_download_dir(
+                                    prof,
+                                    drag.remote_path.clone(),
+                                    local_target,
+                                );
+                                this.show_toast(format!("开始下载文件夹 {}", drag.name));
+                            } else {
+                                this.queue_download_with_check(
+                                    prof,
+                                    drag.remote_path.clone(),
+                                    local_target,
+                                    drag.name.clone(),
+                                );
+                            }
                         }
                     }
                     cx.notify();
@@ -13771,20 +13882,28 @@ fn file_cells(
                                         pos,
                                         Instant::now(),
                                     ));
-                                    if drag.is_dir {
-                                        this.show_toast(
-                                            "暂不支持整文件夹拖拽下载，请拖单个文件".to_string(),
-                                        );
-                                    } else if let Some(prof) =
+                                    if let Some(prof) =
                                         this.pane_ssh_profile(tab_idx, &drag.source_pane_id)
                                     {
                                         let local_target = dest_dir.join(&drag.name);
-                                        this.queue_download_with_check(
-                                            prof,
-                                            drag.remote_path.clone(),
-                                            local_target,
-                                            drag.name.clone(),
-                                        );
+                                        if drag.is_dir {
+                                            this.start_sftp_download_dir(
+                                                prof,
+                                                drag.remote_path.clone(),
+                                                local_target,
+                                            );
+                                            this.show_toast(format!(
+                                                "开始下载文件夹 {}",
+                                                drag.name
+                                            ));
+                                        } else {
+                                            this.queue_download_with_check(
+                                                prof,
+                                                drag.remote_path.clone(),
+                                                local_target,
+                                                drag.name.clone(),
+                                            );
+                                        }
                                     }
                                 }
                                 Some(SessionKind::Ssh) => {
@@ -13793,11 +13912,7 @@ fn file_cells(
                                         pos,
                                         Instant::now(),
                                     ));
-                                    if drag.is_dir {
-                                        this.show_toast(
-                                            "暂不支持整文件夹跨机传输，请拖单个文件".to_string(),
-                                        );
-                                    } else if let (Some(src_prof), Some(dst_prof)) = (
+                                    if let (Some(src_prof), Some(dst_prof)) = (
                                         this.pane_ssh_profile(tab_idx, &drag.source_pane_id),
                                         this.pane_ssh_profile(tab_idx, &pid),
                                     ) {
@@ -13816,16 +13931,29 @@ fn file_cells(
                                             .unwrap_or_else(|| ".".to_string());
                                         let dst_remote = Self::remote_join(&dst_dir, &drag.name);
                                         let dst_label = dst_prof.name.clone();
-                                        this.start_sftp_relay(
-                                            src_prof,
-                                            drag.remote_path.clone(),
-                                            dst_prof,
-                                            dst_remote,
-                                        );
-                                        this.show_toast(format!(
-                                            "开始跨机传输 {} → {}",
-                                            drag.name, dst_label
-                                        ));
+                                        if drag.is_dir {
+                                            this.start_sftp_relay_dir(
+                                                src_prof,
+                                                drag.remote_path.clone(),
+                                                dst_prof,
+                                                dst_remote,
+                                            );
+                                            this.show_toast(format!(
+                                                "开始跨机传输文件夹 {} → {}",
+                                                drag.name, dst_label
+                                            ));
+                                        } else {
+                                            this.start_sftp_relay(
+                                                src_prof,
+                                                drag.remote_path.clone(),
+                                                dst_prof,
+                                                dst_remote,
+                                            );
+                                            this.show_toast(format!(
+                                                "开始跨机传输 {} → {}",
+                                                drag.name, dst_label
+                                            ));
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -15980,7 +16108,77 @@ fn file_cells(
                     }),
                 ));
 
-                if !is_local {
+                if is_local {
+                    let pid_mkdir = pid.clone();
+                    box_el = box_el.child(menu_item(
+                        "ctx-ff-local-mkdir",
+                        "icons/folder-plus.svg",
+                        "新建文件夹",
+                        false,
+                        Box::new(move |this, _, _| {
+                            if let Some(dir) =
+                                this.pane_finders.get(&pid_mkdir).map(|s| PathBuf::from(&s.path))
+                            {
+                                let mut name = "新建文件夹".to_string();
+                                let mut idx = 2usize;
+                                while dir.join(&name).exists() {
+                                    name = format!("新建文件夹 {idx}");
+                                    idx += 1;
+                                }
+                                match std::fs::create_dir(dir.join(&name)) {
+                                    Ok(()) => {
+                                        this.show_toast(format!("已新建文件夹「{name}」"));
+                                        this.refresh_all_pane_finders();
+                                    }
+                                    Err(e) => {
+                                        this.show_toast(format!("新建失败：{e}"));
+                                    }
+                                }
+                            }
+                        }),
+                    ));
+                    let fpath_del = fpath.clone();
+                    let fname_del = fname.clone();
+                    box_el = box_el.child(menu_item(
+                        "ctx-ff-local-trash",
+                        "icons/trash-2.svg",
+                        "移到废纸篓",
+                        true,
+                        Box::new(move |this, _, _| {
+                            let src = PathBuf::from(&fpath_del);
+                            let trashed = dirs::home_dir().and_then(|home| {
+                                let trash = home.join(".Trash");
+                                if !trash.is_dir() {
+                                    return None;
+                                }
+                                let mut dst = trash.join(&fname_del);
+                                let mut idx = 1usize;
+                                while dst.exists() {
+                                    dst = trash.join(append_unique_suffix(&fname_del, idx));
+                                    idx += 1;
+                                }
+                                std::fs::rename(&src, &dst).ok()
+                            });
+                            let res = if trashed.is_some() {
+                                Ok(())
+                            } else if is_dir {
+                                std::fs::remove_dir_all(&src)
+                            } else {
+                                std::fs::remove_file(&src)
+                            };
+                            match res {
+                                Ok(()) => {
+                                    this.show_toast(format!("已移到废纸篓：{fname_del}"));
+                                    this.refresh_local();
+                                    this.refresh_all_pane_finders();
+                                }
+                                Err(e) => {
+                                    this.show_toast(format!("删除失败：{e}"));
+                                }
+                            }
+                        }),
+                    ));
+                } else {
                     let pid_del = pid.clone();
                     let fpath_del = fpath.clone();
                     let fname_del = fname.clone();

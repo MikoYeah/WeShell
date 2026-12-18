@@ -1,6 +1,6 @@
 [package]
 name = "weshell"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 authors = ["MikoYeah <MikoYeah@users.noreply.github.com>"]
 license = "MIT"

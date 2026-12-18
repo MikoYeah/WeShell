@@ -72,6 +72,7 @@ pub struct UpdateInfo {
     pub sha256: Option<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ReleaseEntry {
     /// Release version without leading `v`, e.g. `0.1.1`.
@@ -317,6 +318,7 @@ fn parse_sha256sums(text: &str, asset_name: &str) -> Option<String> {
     })
 }
 
+#[allow(dead_code)]
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);

@@ -1689,6 +1689,160 @@ pub fn spawn_sftp_relay(
     (control, rx)
 }
 
+/// Discover all regular files inside a remote directory in one SSH round-trip.
+async fn list_remote_files_recursive(
+    profile: &SessionProfile,
+    remote_dir: &str,
+) -> Result<Vec<String>> {
+    let cmd = format!("find {} -type f", shell_quote_remote_path(remote_dir));
+    let out = exec_ssh_command_full(profile, &cmd).await?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let files: Vec<String> = stdout
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_string())
+        .collect();
+    Ok(files)
+}
+
+/// Recursively download an entire remote directory into `local_dir`.
+pub fn spawn_sftp_download_dir(
+    profile: SessionProfile,
+    remote_dir: String,
+    local_dir: PathBuf,
+) -> (TransferControl, Receiver<TransferProgress>) {
+    let (tx, rx) = mpsc::channel();
+    let control = TransferControl::new();
+    let ctl = control.clone();
+    tokio_rt().spawn(async move {
+        let id = next_transfer_id();
+        let name = remote_dir
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or(&remote_dir)
+            .to_string();
+        let mut rep = ProgressReporter::new(tx, id, TransferDirection::Download, name);
+        let res: Result<TransferOutcome> = async {
+            std::fs::create_dir_all(&local_dir)?;
+            let files = list_remote_files_recursive(&profile, &remote_dir).await?;
+            let prefix = remote_dir.trim_end_matches('/');
+            for rf in files {
+                if ctl.is_cancelled() {
+                    return Ok(TransferOutcome::Cancelled);
+                }
+                let rel = rf
+                    .strip_prefix(prefix)
+                    .unwrap_or(&rf)
+                    .trim_start_matches('/');
+                if rel.is_empty() {
+                    continue;
+                }
+                let local_file = local_dir.join(rel);
+                if let Some(parent) = local_file.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                if let TransferOutcome::Cancelled =
+                    run_download(&profile, &rf, &local_file, &ctl, &mut rep).await?
+                {
+                    return Ok(TransferOutcome::Cancelled);
+                }
+            }
+            Ok(TransferOutcome::Done)
+        }
+        .await;
+        match res {
+            Ok(TransferOutcome::Done) => {
+                let (t, tot) = (rep.last_transferred, rep.last_total);
+                rep.send(t, tot, TransferState::Done, None)
+            }
+            Ok(TransferOutcome::Cancelled) => {
+                let (t, tot) = (rep.last_transferred, rep.last_total);
+                rep.send(t, tot, TransferState::Cancelled, None)
+            }
+            Err(e) => {
+                let (t, tot) = (rep.last_transferred, rep.last_total);
+                rep.send(t, tot, TransferState::Failed, Some(format!("{e}")))
+            }
+        }
+    });
+    (control, rx)
+}
+
+/// Recursively relay an entire remote directory from Server A to Server B.
+pub fn spawn_sftp_relay_dir(
+    src_profile: SessionProfile,
+    src_remote_dir: String,
+    dst_profile: SessionProfile,
+    dst_remote_dir: String,
+) -> (TransferControl, Receiver<TransferProgress>) {
+    let (tx, rx) = mpsc::channel();
+    let control = TransferControl::new();
+    let ctl = control.clone();
+    tokio_rt().spawn(async move {
+        let id = next_transfer_id();
+        let name = src_remote_dir
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or(&src_remote_dir)
+            .to_string();
+        let tmp_root = std::env::temp_dir().join(format!("weshell-relay-dir-{id}"));
+        let mut rep = ProgressReporter::new(tx, id, TransferDirection::Upload, name);
+        let res: Result<TransferOutcome> = async {
+            std::fs::create_dir_all(&tmp_root)?;
+            let mkdir_cmd = format!("mkdir -p {}", shell_quote_remote_path(&dst_remote_dir));
+            let _ = exec_ssh_command_full(&dst_profile, &mkdir_cmd).await?;
+            let files = list_remote_files_recursive(&src_profile, &src_remote_dir).await?;
+            let src_prefix = src_remote_dir.trim_end_matches('/');
+            let dst_prefix = dst_remote_dir.trim_end_matches('/');
+            for (idx, rf) in files.iter().enumerate() {
+                if ctl.is_cancelled() {
+                    return Ok(TransferOutcome::Cancelled);
+                }
+                let rel = rf
+                    .strip_prefix(src_prefix)
+                    .unwrap_or(rf)
+                    .trim_start_matches('/');
+                if rel.is_empty() {
+                    continue;
+                }
+                let tmp_file = tmp_root.join(format!("f-{idx}"));
+                let dst_file = format!("{dst_prefix}/{rel}");
+                let dl = run_download(&src_profile, rf, &tmp_file, &ctl, &mut rep).await?;
+                if matches!(dl, TransferOutcome::Cancelled) {
+                    let _ = std::fs::remove_file(&tmp_file);
+                    return Ok(TransferOutcome::Cancelled);
+                }
+                let ul = run_upload(&dst_profile, &tmp_file, &dst_file, &ctl, &mut rep, false).await;
+                let _ = std::fs::remove_file(&tmp_file);
+                if matches!(ul?, TransferOutcome::Cancelled) {
+                    return Ok(TransferOutcome::Cancelled);
+                }
+            }
+            Ok(TransferOutcome::Done)
+        }
+        .await;
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        match res {
+            Ok(TransferOutcome::Done) => {
+                let (t, tot) = (rep.last_transferred, rep.last_total);
+                rep.send(t, tot, TransferState::Done, None)
+            }
+            Ok(TransferOutcome::Cancelled) => {
+                let (t, tot) = (rep.last_transferred, rep.last_total);
+                rep.send(t, tot, TransferState::Cancelled, None)
+            }
+            Err(e) => {
+                let (t, tot) = (rep.last_transferred, rep.last_total);
+                rep.send(t, tot, TransferState::Failed, Some(format!("{e}")))
+            }
+        }
+    });
+    (control, rx)
+}
+
 /// What the remote command said on stderr / how it exited, collected by
 /// a drain task that owns the channel's read half while the main loop
 /// sends on the write half. Without this, a remote failure is invisible:

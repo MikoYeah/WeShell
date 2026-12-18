@@ -39,6 +39,7 @@ pub struct AppTheme {
     pub bg_surface: Hsla,
     pub bg_elevated: Hsla,
     pub bg_hover: Hsla,
+    #[allow(dead_code)]
     pub bg_active: Hsla,
     pub border_subtle: Hsla,
     pub border_strong: Hsla,

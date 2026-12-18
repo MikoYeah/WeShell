@@ -70,6 +70,7 @@ pub struct TerminalTab {
 
 /// Snapshot of the command currently being typed at a live shell prompt,
 /// together with cursor grid geometry for anchoring the autosuggestion popup.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct PromptInputContext {
     pub input: String,

@@ -537,6 +537,41 @@ pub fn is_git_hosting_ssh_entry(alias: &str, hostname: &str, username: &str) -> 
     false
 }
 
+/// Deduplicate SSH Config profiles that point to the exact same `(username, host, port)`
+/// (e.g. `no1` and `82.156.136.111` both targeting `root@82.156.136.111:22`),
+/// preferring a friendly named alias over a raw IP/hostname alias.
+pub fn deduplicate_ssh_config_profiles(profiles: Vec<SessionProfile>) -> Vec<SessionProfile> {
+    let mut best_by_target: std::collections::BTreeMap<(String, String, u16), usize> =
+        std::collections::BTreeMap::new();
+    let mut out: Vec<SessionProfile> = Vec::with_capacity(profiles.len());
+
+    let is_raw_host_name = |p: &SessionProfile| -> bool {
+        p.name.eq_ignore_ascii_case(&p.host) || p.name.parse::<std::net::IpAddr>().is_ok()
+    };
+
+    for prof in profiles {
+        if !(prof.id.starts_with("sshcfg-") && prof.group == "SSH Config 导入") {
+            out.push(prof);
+            continue;
+        }
+        let key = (
+            prof.username.to_ascii_lowercase(),
+            prof.host.to_ascii_lowercase(),
+            prof.port,
+        );
+        if let Some(&existing_idx) = best_by_target.get(&key) {
+            if is_raw_host_name(&out[existing_idx]) && !is_raw_host_name(&prof) {
+                out[existing_idx] = prof;
+            }
+        } else {
+            let idx = out.len();
+            best_by_target.insert(key, idx);
+            out.push(prof);
+        }
+    }
+    out
+}
+
 pub fn import_ssh_config() -> Vec<SessionProfile> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
@@ -669,7 +704,7 @@ pub fn import_ssh_config() -> Vec<SessionProfile> {
         });
     }
 
-    out
+    deduplicate_ssh_config_profiles(out)
 }
 
 #[cfg(target_os = "macos")]
@@ -884,14 +919,15 @@ pub fn load_profiles() -> Vec<SessionProfile> {
     }
 
     // Prune previously auto-imported Git code-hosting entries (e.g. github.com,
-    // github.com-mikoyeah) from the `SSH Config 导入` group so they don't clutter
-    // the interactive SSH host sidebar.
+    // github.com-mikoyeah) and duplicate raw-IP aliases pointing to the same
+    // user@host:port in `SSH Config 导入`.
     let before_len = profiles.len();
     profiles.retain(|p| {
         !(p.id.starts_with("sshcfg-")
             && p.group == "SSH Config 导入"
             && is_git_hosting_ssh_entry(&p.name, &p.host, &p.username))
     });
+    profiles = deduplicate_ssh_config_profiles(profiles);
     if profiles.len() != before_len {
         let _ = save_profiles(&profiles);
     }
@@ -1077,6 +1113,7 @@ pub fn save_snippets(snippets: &[UserSnippet]) -> anyhow::Result<()> {
 }
 
 /// Encrypted cross-device config sync bundle (AES-256-GCM + iterated SHA-256 KDF).
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncBundle {
     pub version: u32,
@@ -1085,6 +1122,7 @@ pub struct SyncBundle {
     pub snippets: Vec<UserSnippet>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EncryptedSyncEnvelope {
     format: String,
@@ -1093,6 +1131,7 @@ struct EncryptedSyncEnvelope {
     ciphertext_b64: String,
 }
 
+#[allow(dead_code)]
 fn derive_sync_key(passphrase: &str, salt: &[u8; 16]) -> [u8; 32] {
     let mut hash = {
         let mut h = Sha256::new();
@@ -1114,6 +1153,7 @@ fn derive_sync_key(passphrase: &str, salt: &[u8; 16]) -> [u8; 32] {
     hash
 }
 
+#[allow(dead_code)]
 pub fn export_encrypted_sync_bundle(
     bundle: &SyncBundle,
     passphrase: &str,
@@ -1147,6 +1187,7 @@ pub fn export_encrypted_sync_bundle(
     Ok(serde_json::to_string_pretty(&env)?)
 }
 
+#[allow(dead_code)]
 pub fn import_encrypted_sync_bundle(
     encoded: &str,
     passphrase: &str,
@@ -1238,5 +1279,25 @@ mod tests {
         assert!(!is_git_hosting_ssh_entry("dev82", "10.216.10.82", "root"));
         assert!(!is_git_hosting_ssh_entry("comp", "10.144.144.6", "znroot"));
         assert!(!is_git_hosting_ssh_entry("no1", "82.156.136.111", "root"));
+    }
+
+    #[test]
+    fn ssh_config_deduplicates_raw_ip_when_named_alias_exists() {
+        let mut p1 = SessionProfile::local_default();
+        p1.id = "sshcfg-82.156.136.111".into();
+        p1.name = "82.156.136.111".into();
+        p1.group = "SSH Config 导入".into();
+        p1.kind = SessionKind::Ssh;
+        p1.host = "82.156.136.111".into();
+        p1.username = "root".into();
+        p1.port = 22;
+
+        let mut p2 = p1.clone();
+        p2.id = "sshcfg-no1".into();
+        p2.name = "no1".into();
+
+        let deduped = deduplicate_ssh_config_profiles(vec![p1, p2]);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].name, "no1");
     }
 }
